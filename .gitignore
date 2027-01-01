@@ -1,0 +1,9 @@
+*.model
+__pycache__/
+.ipynb_checkpoints/
+.pytest_cache/
+*.egg-info/
+build/
+SYNTH*.toml
+my_event.toml
+.DS_Store

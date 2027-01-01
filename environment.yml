@@ -3,14 +3,15 @@ channels:
   - conda-forge
   - defaults
 dependencies:
-  - utm
+  - python>=3.11
   - obspy
   - numpy
+  - scipy
   - pyproj
   - cartopy
   - matplotlib
   - ipython
   - notebook
   - toml
-  - pandas
-  - dask
+  - pip
+  - pytest
