@@ -1,1183 +1,724 @@
-from obspy.taup import TauPyModel
-import numpy as np
-from pyproj import Geod
-import datetime, warnings, pickle, utm, time, cartopy, toml, dask, pdb
-from obspy import UTCDateTime
-from obspy.signal.trigger import recursive_sta_lta
-from obspy.taup import taup_create
-from obspy.geodetics import locations2degrees, degrees2kilometers
-from scipy.ndimage import gaussian_filter
-import matplotlib.pyplot as plt
-from matplotlib.dates import date2num, num2date
-from matplotlib import gridspec
-try:
-    from scipy.integrate import simpson as simps
-except ImportError:
-    from scipy.integrate import simps
-try:
-    from scipy.integrate import trapezoid as trapz
-except ImportError:
-    from scipy.integrate import trapz
+'''
+PGS: Probabilistic Global Search for seismic and acoustic event location
+
+Quick start (see README.md and tutorial.ipynb):
+
+    import pgs
+    event = pgs.locate('event.toml', t_std=0.2, b_std=5)
+    print(event)
+    event.plot()
+
+Method: every point of a latitude, longitude and depth grid is scored with the product of a Gaussian for each P and S
+arrival time and each backazimuth (Arrowsmith et al., 2021, doi 10.1785/0220200292).
+'''
+import concurrent.futures
+import contextlib
+import hashlib
+import json
+import os
+import sys
+import warnings
+from pathlib import Path
+
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
+import matplotlib.pyplot as plt
+import numpy as np
+import toml
 from cartopy.io import shapereader
-from multiprocessing import Pool
-from dask.distributed import Client, progress
-warnings.filterwarnings("ignore")
+from matplotlib.dates import date2num, num2date
+from obspy import UTCDateTime
+from obspy.taup import TauPyModel
+from obspy.taup.taup_create import build_taup_model
+from pyproj import Geod
+from scipy.ndimage import gaussian_filter
 
-def make_model_file(config, del_dist=5, p_phase=['P','p'], s_phase=['S','s'],
-                    threads_per_worker=1, n_workers=12):
+GEOD = Geod(ellps='sphere')
+KM_PER_DEG = 111.1
+MODEL_VERSION = 2                       # of the travel-time file; version 1 was a pickle
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------------------------------------------------
+
+def load_config(config):
     '''
-    Makes a model file for a given configuration, containing predicted travel times
-    and backazimuths for each spatial grid point
-
-    del_dist defines the spacing in kilometers between each point on the travel time curve
+    Returns the configuration as a dictionary, given a dictionary or the name of a TOML file, after checking it.
+    Raises a ValueError that lists everything that is wrong.
     '''
+    if not isinstance(config, dict):
+        if not Path(config).exists():
+            raise FileNotFoundError(f'No configuration file called {config}')
+        config = toml.load(config)
 
-    # Defining source grid and set of distances:
-    x, y, z = make_source_grid(config['grid']['bounds'],
-                               config['grid']['N_lon'],
-                               config['grid']['N_lat'],
-                               config['grid']['N_d'])
-    grid_dist_max = get_max_distance_gridnode(config['stations']['stlo'],
-                                              config['stations']['stla'],
-                                              config['grid']['bounds'])
-    grid_dists = np.arange(0, grid_dist_max+del_dist, del_dist)
-    
-    # Computing P and S wave traveltimes for each distance:
-    try:
-        model = TauPyModel(model=config['earth_model'].split('.')[0])
-    except:
-        print('Earth model may not exist and needs to be generated from tvel file')
-        pdb.set_trace()
-    grid_times_p, grid_times_s = make_ttcurves(model, grid_dists, z,
-                                               p_phases=p_phase,
-                                               s_phases=s_phase,
-                                               threads_per_worker=threads_per_worker,
-                                               n_workers=n_workers)
+    problems = []
+    for name in ('model_file', 'earth_model', 'grid', 'stations'):
+        if name not in config:
+            problems.append(f'"{name}" is missing')
+    grid, stations = config.get('grid', {}), config.get('stations', {})
+    for name in ('bounds', 'N_lon', 'N_lat', 'N_d'):
+        if 'grid' in config and name not in grid:
+            problems.append(f'"{name}" is missing from [grid]')
+    bounds = grid.get('bounds')
+    if bounds is not None:
+        if len(bounds) != 6:
+            problems.append('"bounds" needs six numbers: min_lon, max_lon, min_lat, max_lat, min_depth, max_depth')
+        elif bounds[0] >= bounds[1] or bounds[2] >= bounds[3] or bounds[4] > bounds[5]:
+            problems.append('"bounds" has a minimum larger than its maximum (order: lon, lat, depth)')
+        elif max(abs(bounds[2]), abs(bounds[3])) > 90:
+            problems.append('"bounds" has a latitude beyond 90 degrees (order: lon, lat, depth)')
+    for name in ('N_lon', 'N_lat'):
+        if grid.get(name, 2) < 2:
+            problems.append(f'"{name}" must be at least 2')
+    if grid.get('N_d', 1) < 1:
+        problems.append('"N_d" must be at least 1')
+    for name in ('stla', 'stlo'):
+        if 'stations' in config and name not in stations:
+            problems.append(f'"{name}" is missing from [stations]')
+    n = len(stations.get('stla', []))
+    if len(stations.get('stlo', [])) != n:
+        problems.append('"stla" and "stlo" have different lengths')
+    for name in ('t_p', 't_s', 'b', 't_i'):
+        values = config.get('data', {}).get(name)
+        if values is not None and len(values) != n:
+            problems.append(f'"{name}" in [data] has {len(values)} values for {n} stations (use "" where there is none)')
+    if problems:
+        raise ValueError('Problems in the configuration:\n  - ' + '\n  - '.join(problems))
+    return config
 
-    # Computing traveltimes and backazimuths for each source grid point:
-    t_p, t_s = compute_traveltimes_grid(config['grid']['N_lat'], config['grid']['N_lon'],
-                                        config['grid']['N_d'], x, y,
-                                        config['stations']['stlo'],
-                                        config['stations']['stla'],
-                                        grid_dists, del_dist, grid_times_p, grid_times_s,
-                                        threads_per_worker=threads_per_worker,
-                                        n_workers=n_workers)
-    b = compute_backazimuths_grid(config['grid']['N_lat'], config['grid']['N_lon'], x, y,
-                                  config['stations']['stlo'], config['stations']['stla'])
-    
-    # Saving predictions for source grid:
-    data = [t_p, t_s, b]
-    pickle.dump(data, open(config['model_file'], 'wb'))
+
+def _axes(config):
+    '''Longitudes, latitudes and depths of the source grid'''
+    g = config['grid']
+    b = g['bounds']
+    return np.linspace(b[0], b[1], g['N_lon']), np.linspace(b[2], b[3], g['N_lat']), np.linspace(b[4], b[5], g['N_d'])
+
+
+def _origin_times(config):
+    '''Trial origin times (matplotlib date numbers)'''
+    if 'time-grid' not in config:
+        raise ValueError('The configuration has no [time-grid], which do_location needs. pgs.locate does not need one.')
+    t = config['time-grid']
+    return np.linspace(date2num(UTCDateTime(t['t_start']).datetime), date2num(UTCDateTime(t['t_end']).datetime), t['N_t'])
+
+
+def _measured(config, name):
+    '''Measurements called name (t_p, t_s, t_i as UTCDateTime, b as degrees), one per station, None where there is none'''
+    values = config.get('data', {}).get(name)
+    if values is None:
+        return [None] * len(config['stations']['stla'])
+    return [None if v is None or v == '' else float(v) if name == 'b' else UTCDateTime(v) for v in values]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Predicted travel times and backazimuths
+# ---------------------------------------------------------------------------------------------------------------------
 
 def make_source_grid(bounds, N_lon, N_lat, N_d):
     '''
     Generates a source grid
-    
+
     Inputs:
     bounds is a list with: [min_lon, max_lon, min_lat, max_lat, min_dep, max_dep]
     N_lon, N_lat, and N_d are the number of discrete points in lon, lat and depth
-    
+
     Outputs:
-    x, y are matrices containing horizontal nodes, with dimension [N_lon, N_lat]
+    x, y are matrices containing horizontal nodes, with dimension [N_lat, N_lon]
     z is a vector of vertical nodes, with dimension [N_d]
     '''
-    
-    # Computing source grid:
-    lons = np.linspace(bounds[0], bounds[1], N_lon)
-    lats = np.linspace(bounds[2], bounds[3], N_lat)
-    x, y = np.meshgrid(lons, lats)
-    z = np.linspace(bounds[4], bounds[5], N_d)
+    x, y = np.meshgrid(np.linspace(bounds[0], bounds[1], N_lon), np.linspace(bounds[2], bounds[3], N_lat))
+    return x, y, np.linspace(bounds[4], bounds[5], N_d)
 
-    return x, y, z
 
-def get_max_distance_gridnode(stlo, stla, bounds):
+def _distances_backazimuths(x, y, stlo, stla):
+    '''Distance (km) and backazimuth (degrees) from every station to every grid node, each [N_s, N_lat, N_lon]'''
+    dist, baz = np.zeros((2, len(stla)) + x.shape)
+    for i, (lo, la) in enumerate(zip(stlo, stla)):
+        _, b, d = GEOD.inv(x, y, np.full(x.shape, lo), np.full(x.shape, la))
+        dist[i], baz[i] = d / 1000, b % 360
+    return dist, baz
+
+
+def _earth_model_name(earth_model):
     '''
-    Returns the maximum distance to a grid node (km) given a set of stations
-    and bounds
+    Name or file to give to TauPyModel. A .tvel or .nd file is converted first, if that has not been done since it
+    last changed.
     '''
-
-    g = Geod(ellps='sphere')
-
-    grid_dists = []
-    for i in range(0, len(stla)):
-        _,_,d1 = g.inv(bounds[0],bounds[2],stlo[i],stla[i])
-        _,_,d2 = g.inv(bounds[0],bounds[3],stlo[i],stla[i])
-        _,_,d3 = g.inv(bounds[1],bounds[2],stlo[i],stla[i])
-        _,_,d4 = g.inv(bounds[1],bounds[3],stlo[i],stla[i])
-        dmax = np.max((d1,d2,d3,d4))/1000
-        grid_dists.append(dmax)
-    grid_dist_max = np.ceil(np.max(grid_dists))
-    
-    return grid_dist_max
+    path = Path(earth_model)
+    if path.suffix in ('.tvel', '.nd') and path.exists():
+        built = path.with_suffix('.npz')
+        if not built.exists() or built.stat().st_mtime < path.stat().st_mtime:
+            build_taup_model(str(path), output_folder=str(path.resolve().parent), verbose=False)
+        return str(built.resolve())
+    return earth_model if path.suffix == '.npz' else str(earth_model).split('.')[0]
 
 
-def _compute_tt_for_dist(arg, z, model, grid_dists, p_phase_list, s_phase_list):
+def _load_earth_model(earth_model):
+    try:
+        return TauPyModel(model=_earth_model_name(earth_model))
+    except FileNotFoundError:
+        raise ValueError(f'Earth model "{earth_model}" not found. Give the name of one that comes with ObsPy, such as "ak135" or '
+                         '"iasp91", or the path of a .tvel file') from None
+
+
+@contextlib.contextmanager
+def _main_hidden():
     '''
-    (PRIVATE) Computes predicted P and S traveltimes for a given distance defined by
-    grid_dists[arg] and a range of depths defined by z
+    While this is active, new processes do not import the script that the user is running. Otherwise each of them would run
+    it from the start, unless its code was under if __name__ == "__main__":
     '''
-    
-    grid_times_p = np.zeros(len(z))
-    grid_times_s = np.zeros(len(z))
-    for j in range(0, len(z)):
-        arrivals_p = model.get_travel_times(source_depth_in_km=z[j],
-                                    distance_in_degree=grid_dists[arg]/111.1,
-                                    phase_list=p_phase_list)
-        grid_times_p[j] = arrivals_p[0].time
-        arrivals_s = model.get_travel_times(source_depth_in_km=z[j],
-                                    distance_in_degree=grid_dists[arg]/111.1,
-                                    phase_list=s_phase_list)
-        grid_times_s[j] = arrivals_s[0].time
-    
-    return grid_times_p, grid_times_s
+    main = sys.modules['__main__']
+    saved = {name: main.__dict__.pop(name) for name in ('__file__', '__spec__') if name in main.__dict__}
+    main.__spec__ = None
+    try:
+        yield
+    finally:
+        main.__dict__.update(saved)
 
-def make_ttcurves(model, grid_dists, z, p_phases=["P","p"], s_phases=["S","s"],
-                  threads_per_worker=1, n_workers=12):
+
+_worker_model = None
+
+
+def _start_worker(earth_model):
+    global _worker_model
+    _worker_model = _load_earth_model(earth_model)
+
+
+def _first_arrivals(args, model=None):
+    '''First arrival time for one depth and phase list at each distance (nan where there is none)'''
+    depth, phases, dists = args
+    times = np.full(len(dists), np.nan)
+    for i, d in enumerate(dists):
+        arrivals = (model or _worker_model).get_travel_times(source_depth_in_km=depth, distance_in_degree=d / KM_PER_DEG, phase_list=phases)
+        if len(arrivals):
+            times[i] = arrivals[0].time
+    return times
+
+
+def make_ttcurves(earth_model, grid_dists, z, p_phases=('P', 'p'), s_phases=('S', 's'), n_workers=None):
     '''
-    Computes predicted travel time curves for a range of distances and depths
+    Computes first-arrival travel time curves for a range of distances and depths
 
     Inputs:
-    model is a TauPyModel
+    earth_model is the name of an Earth model
     grid_dists is a vector of distances (km)
     z is a vector of depths (km)
+    n_workers is the number of processes (by default, half of the processors and at most 8; only one for short jobs)
 
     Outputs
     p-wave travel times for each distance and depth [N_distances, N_depths]
     s-wave travel times for each distance and depth [N_distances, N_depths]
     '''
-
-    p_phase_list = p_phases; s_phase_list = s_phases
-
-    # Create and manage client with context manager
-    with Client(threads_per_worker=threads_per_worker, n_workers=n_workers) as client:
-        # Building delayed loop
-        lazy_results = []
-        for i in range(0, len(grid_dists)):
-            lazy_result = dask.delayed(_compute_tt_for_dist)(i, z, model, grid_dists, p_phase_list, s_phase_list)
-            lazy_results.append(lazy_result)
-        
-        # Running loop with dask
-        res = dask.compute(*lazy_results)
-
-    # Process results outside the context manager
+    jobs = [(float(depth), list(phases), grid_dists) for phases in (p_phases, s_phases) for depth in z]
+    if n_workers is None:
+        n_workers = min(8, max(1, (os.cpu_count() or 2) // 2)) if len(jobs) * len(grid_dists) > 1000 else 1
+    _earth_model_name(earth_model)                                  # converts a .tvel file once, before the workers start
+    res = None
+    if n_workers > 1:
+        try:
+            with _main_hidden(), concurrent.futures.ProcessPoolExecutor(n_workers, initializer=_start_worker, initargs=(earth_model,)) as pool:
+                res = list(pool.map(_first_arrivals, jobs))
+        except concurrent.futures.process.BrokenProcessPool:
+            warnings.warn('Could not use several processes, so using one')
+    if res is None:
+        model = _load_earth_model(earth_model)
+        res = [_first_arrivals(job, model) for job in jobs]
     res = np.array(res)
-    grid_times_p = res[:,0,:]
-    grid_times_s = res[:,1,:]
+    return res[:len(z)].T, res[len(z):].T
 
-    return grid_times_p, grid_times_s
 
-def _predict_times_for_station(arg, N_lat, N_lon, N_d, x, y, stlo, stla, grid_dists, del_dist, grid_times_p, grid_times_s):
+def interpolate_times(dist, grid_dists, grid_times):
     '''
-    (PRIVATE) Computes predicted arrival time at a single station (arg provides the index) for each grid node by
-    interpolating between arrival times computed as a function of distance
+    Travel times at distances dist (any shape) from curves [N_distances, N_depths]. Returns dist.shape + [N_depths].
+
+    Interpolates the square of the time against the square of the distance, which is exact for a straight ray from a
+    buried source, where the curve itself bends sharply near the epicentre.
     '''
+    dist, u = np.asarray(dist), np.asarray(grid_dists) ** 2
+    out = np.empty(dist.shape + (grid_times.shape[1],))
+    for k in range(grid_times.shape[1]):
+        out[..., k] = np.sqrt(np.interp(dist ** 2, u, grid_times[:, k] ** 2, left=np.nan, right=np.nan))
+    return out
 
-    g = Geod(ellps='sphere')
 
-    t_p = np.zeros((N_lat, N_lon, N_d))
-    t_s = np.zeros((N_lat, N_lon, N_d))
-    for i in range(0, N_lat):
-        for j in range(0, N_lon):
-            for k in range(0, N_d):
-                az12,az21,dist = g.inv(x[i,j],y[i,j],stlo[arg],stla[arg])
-                dist = dist/1000
-                ix = np.argmin(np.abs(dist - grid_dists))    # Finding the index of grid_dists that is closest to dist
-                
-                # Interpolating between pre-computed values for grid point:
-                dist_resid = dist - grid_dists[ix]
-                if dist_resid > 0:
-                    del_t_p = grid_times_p[ix+1,k] - grid_times_p[ix,k]
-                    grad_p = del_t_p/del_dist
-                    t_p[i,j,k] = grid_times_p[ix,k] + (dist_resid * grad_p)
-                    del_t_s = grid_times_s[ix+1,k] - grid_times_s[ix,k]
-                    grad_s = del_t_s/del_dist
-                    t_s[i,j,k] = grid_times_s[ix,k] + (dist_resid * grad_s)
-                elif dist_resid < 0:
-                    del_t_p = grid_times_p[ix,k] - grid_times_p[ix-1,k]
-                    grad_p = del_t_p/del_dist
-                    t_p[i,j,k] = grid_times_p[ix-1,k] + (np.abs(dist_resid) * grad_p)
-                    del_t_s = grid_times_s[ix,k] - grid_times_s[ix-1,k]
-                    grad_s = del_t_s/del_dist
-                    t_s[i,j,k] = grid_times_s[ix-1,k] + (np.abs(dist_resid) * grad_s)
-                else:
-                    t_p[i,j,k] = grid_times_p[ix,k]
-                    t_s[i,j,k] = grid_times_s[ix,k]
-    
-    return t_p, t_s
+def _model_key(config):
+    '''Identifies what the predictions depend on, so that a file made for another grid is not used by mistake'''
+    source = config['earth_model']
+    if Path(source).suffix in ('.tvel', '.nd') and Path(source).exists():
+        source = hashlib.sha256(Path(source).read_bytes()).hexdigest()
+    parts = [MODEL_VERSION, source] + [config['grid'][k] for k in ('bounds', 'N_lon', 'N_lat', 'N_d')] + [config['stations'][k] for k in ('stlo', 'stla')]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
-def compute_traveltimes_grid(N_lat, N_lon, N_d, x, y, stlo, stla, grid_dists, del_dist, grid_times_p, grid_times_s,
-                             threads_per_worker=1, n_workers=12):
+
+def make_model_file(config, del_dist=1, p_phase=('P', 'p'), s_phase=('S', 's'), threads_per_worker=None, n_workers=None):
     '''
-    Computes traveltimes for each grid node and station location by interpolating 1D travel time curves
+    Makes a model file for a given configuration, containing predicted travel times and backazimuths for each grid point.
+    locate and do_location do this themselves when it is needed.
+
+    del_dist defines the spacing in kilometers between each point on the travel time curve
+    n_workers is the number of processes, chosen automatically by default (threads_per_worker is no longer used)
     '''
-    
-    N_s = len(stla)
+    config = load_config(config)
+    if del_dist <= 0:
+        raise ValueError('del_dist must be larger than zero')
+    lons, lats, z = _axes(config)
+    x, y = np.meshgrid(lons, lats)
+    dist, b = _distances_backazimuths(x, y, config['stations']['stlo'], config['stations']['stla'])
 
-    # Create and manage client with context manager
-    with Client(threads_per_worker=threads_per_worker, n_workers=n_workers) as client:
-        lazy_results = []
-        for i in range(0, N_s):
-            lazy_result = dask.delayed(_predict_times_for_station)(i, N_lat, N_lon, 
-                                   N_d, x, y, stlo, stla, grid_dists, del_dist, grid_times_p, grid_times_s)
-            lazy_results.append(lazy_result)
-        
-        # Running loop with dask
-        res = dask.compute(*lazy_results)
+    # Travel time curves, only at the distances found between the stations and the grid:
+    nodes = [np.arange(np.floor(d.min() / del_dist), np.ceil(d.max() / del_dist) + 1) for d in dist]
+    grid_dists = np.unique(np.concatenate(nodes)) * del_dist
+    grid_times_p, grid_times_s = make_ttcurves(config['earth_model'], grid_dists, z, p_phase, s_phase, n_workers)
 
-    # Process results outside the context manager
-    res = np.array(res)
-    t_p = res[:,0,:,:,:]
-    t_s = res[:,1,:,:,:]
+    with open(config['model_file'], 'wb') as f:
+        np.savez(f, key=_model_key(config), t_p=interpolate_times(dist, grid_dists, grid_times_p),
+                 t_s=interpolate_times(dist, grid_dists, grid_times_s), b=b)
 
-    return t_p, t_s
 
-def compute_backazimuths_grid(N_lat, N_lon, x, y, stlo, stla):
+def load_model_file(config):
     '''
-    Computes backazimuths for each spatial grid node and station location
+    Returns predicted P times, S times [N_s, N_lat, N_lon, N_d] and backazimuths [N_s, N_lat, N_lon]. The file is made
+    first if it does not exist, was made for other stations or another grid, or comes from an older version of pgs.
     '''
+    config = load_config(config)
+    path, reason = Path(config['model_file']), None
+    if not path.exists():
+        reason = 'does not exist yet'
+    else:
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                if str(data['key']) == _model_key(config):
+                    return data['t_p'], data['t_s'], data['b']
+            reason = 'was made for another grid, set of stations or Earth model'
+        except (ValueError, KeyError, OSError, EOFError):
+            reason = 'is from an older version of pgs'
+    print(f'{path} {reason}: computing travel times...')
+    make_model_file(config)
+    with np.load(path, allow_pickle=False) as data:
+        return data['t_p'], data['t_s'], data['b']
 
-    g = Geod(ellps='sphere')
 
-    N_s = len(stla)
-
-    b = np.zeros((N_s, N_lat, N_lon))
-    for l in range(0, N_s):
-        for i in range(0, N_lat):
-            for j in range(0, N_lon):
-                az12,az21,dist = g.inv(x[i,j],y[i,j],stlo[l],stla[l])
-                b[l,i,j] = az21 % 360
-    
-    return b
-
-def compute_predictions(config, evla, evlo, evdp, evt0, std_p=0, std_s=0, std_b=0):
+def compute_predictions(config, evla, evlo, evdp, evt0, std_p=0, std_s=0, std_b=0, seed=None):
     '''
-    Computes synthetic observed arrival times and backazimuths for a given model, event, indices
-    of stations that observed the event (stid_event), stations, and specified uncertainties, where:
-    - std_p is the standard deviation of Gaussian errors to add to P-wave arrivals
-    - std_s is the standard deviation of Gaussian errors to add to S-wave arrivals
-    - std_b is the standard deviation of Gaussian errors to add to backazimuth measurements
-    '''
-    
-    g = Geod(ellps='sphere')
-    
-    try:
-        model = TauPyModel(model=config['earth_model'].split('.')[0])
-    except:
-        print('Earth model has not been created!')
-        pdb.set_trace()
-    
-    stla = config['stations']['stla']
-    stlo = config['stations']['stlo']
-    N_sta = len(stla)
-    
-    # Initialize output vectors:
-    t_a_p = np.zeros(N_sta)
-    t_a_s = np.zeros(N_sta)
-    b_a = np.zeros(N_sta)
-    
-    # Creating perturbations to add to predictions:
-    t_noi_p = np.random.normal(0, std_p, N_sta)
-    t_noi_s = np.random.normal(0, std_s, N_sta)
-    b_noi = np.random.normal(0, std_b, N_sta)
-    
-    for i in range(0, N_sta):
-        az12,az21,dist = g.inv(evlo,evla,stlo[i],stla[i])
-        dist = dist/1000
-        arrivals_p = model.get_travel_times(source_depth_in_km=evdp,
-                                      distance_in_degree=dist/111.1,
-                                      phase_list=["P","p"])
-        arrivals_s = model.get_travel_times(source_depth_in_km=evdp,
-                                      distance_in_degree=dist/111.1,
-                                      phase_list=["S","s"])
-        t_a_p[i] = evt0 + (arrivals_p[0].time + t_noi_p[i])/86400
-        t_a_s[i] = evt0 + (arrivals_s[0].time + t_noi_s[i])/86400
-        b_a[i] = (az21 + b_noi[i]) % 360.
-    
-    # Converting config to a string and adding predictions:
-    config = toml.dumps(config)
-    config = config + '\n'
-    config = config + '[data]'
-    config = config + '\n' + 't_p = ' + str([str(UTCDateTime(num2date(t_a_p_i))) for t_a_p_i in t_a_p])
-    config = config + '\n' + 't_s = ' + str([str(UTCDateTime(num2date(t_a_s_i))) for t_a_s_i in t_a_s])
-    config = config + '\n' + 'b = ' + str([str(b_a_i) for b_a_i in b_a])
+    Computes synthetic arrival times and backazimuths for an event, writes them to a TOML file named after the model file,
+    and returns the new configuration
 
-    # Converting config to TOML and writing to file:
-    config = toml.loads(config)
-    with open(config['model_file'].replace('.model','.toml'), 'w') as f:
+    - evt0 is the origin time (anything UTCDateTime accepts, or a matplotlib date number)
+    - std_p, std_s and std_b are the standard deviations of Gaussian errors to add to P times, S times and backazimuths
+    - seed makes the errors repeatable
+    '''
+    config = load_config(config)
+    model, rng = _load_earth_model(config['earth_model']), np.random.default_rng(seed)
+    t0 = UTCDateTime(num2date(evt0)) if isinstance(evt0, (int, float, np.number)) else UTCDateTime(evt0)
+    dist, baz = _distances_backazimuths(np.array([[evlo]], float), np.array([[evla]], float), config['stations']['stlo'], config['stations']['stla'])
+    data = dict(t_p=[], t_s=[], b=[])
+    for d, b in zip(dist.ravel(), baz.ravel()):
+        for name, phases, std in (('t_p', ['P', 'p'], std_p), ('t_s', ['S', 's'], std_s)):
+            t = _first_arrivals((evdp, phases, [d]), model)[0]
+            data[name].append('' if np.isnan(t) else str(t0 + t + rng.normal(0, std)))
+        data['b'].append(str((b + rng.normal(0, std_b)) % 360))
+    config = {**config, 'data': data}
+    path = Path(config['model_file'])
+    path = path.with_suffix('.toml') if path.suffix == '.model' else Path(f'{path}.toml')
+    with open(path, 'w') as f:
         toml.dump(config, f)
-    
+    return config
 
-def gaussian(residual, std):
-    '''
-    Returns the value of a Gaussian distribution given a residual and
-    standard deviation, std
-    '''
-    
-    gauss = (1/np.sqrt(2*np.pi*std**2)) * np.exp(-0.5 * (residual/std)**2)    # Adding normalization term
-    #gauss = np.exp(-0.5 * (residual/std)**2)                                 # For Gaussian errors
-    #gauss = np.exp(-np.abs(residual)/std)                                    # For Laplacian errors
-    
-    return gauss
 
-def _get_likelihood_for_event_hypothesis(i, j, k, t0, t_p, t_s, t_a_p, t_a_s, b, b_a, use_p, use_s, use_b, t_std, b_std):
-    '''
-    Returns the likelihood for an event hypothesis defined by (i, j, k, t0)
-    
-    i = index of longitude (integer)
-    j = index of latitude (integer)
-    k = index of depth (integer)
-    t0 = origin time (float in datenum format)
-    
-    tt = travel time predictions (NumPy array of dimensions [N_s, N_lat, N_lon, N_d])
-    
-    t_a = arrival times
-    '''
-    
-    # Loop over stations:
-    likl = 1
-    for l in range(0, len(t_a_p)):
+# ---------------------------------------------------------------------------------------------------------------------
+# Location
+# ---------------------------------------------------------------------------------------------------------------------
 
-        # Compute predicted arrival times:
-        tpp = t0 + t_p[l, i, j, k]/86400
-        tps = t0 + t_s[l, i, j, k]/86400
-        
-        # ---------
-        # Define whether to use P, S, or backazimuth for the specific station:
-        use_p_l = use_p; use_s_l = use_s; use_b_l = use_b
-        # Turning off P, S, or backazimuth if the measurement is None for specific station:
-        if not(t_a_p[l]):
-            use_p_l = False
-        if not(t_a_s[l]):
-            use_s_l = False
-        if not(b_a[l]):
-            use_b_l = False
-        # ---------
-        if use_p_l:
-            res_p = (t_a_p[l] - tpp)*86400
-        if use_s_l:
-            res_s = (t_a_s[l] - tps)*86400
-        if use_b_l:
-            angle_diff = (b_a[l] - b[l, i, j])
-            res_b = (angle_diff+180) % 360 - 180
+def _misfit(config, t_std, b_std, use_p, use_s, use_b):
+    '''
+    Everything needed to score the grid. With Gaussian errors, the misfit at origin time t0 is
+        misfit + weight * (t0 - best_t0)**2
+    so the origin time never has to be searched.
 
-        if use_p_l:
-            if use_s_l:
-                if use_b_l:
-                    likl = likl * gaussian(res_p, t_std) * gaussian(res_s, t_std) * gaussian(res_b, b_std)
-                else:
-                    likl = likl * gaussian(res_p, t_std) * gaussian(res_s, t_std)
-            else:
-                if use_b_l:
-                    likl = likl * gaussian(res_p, t_std) * gaussian(res_b, b_std)
-                else:
-                    likl = likl * gaussian(res_p, t_std)
+    Returns misfit and best_t0 (s after t_ref), each [N_lat, N_lon, N_d], weight (1/s^2, zero if no times are used), t_ref
+    '''
+    t_p, t_s, baz = load_model_file(config)
+    n = len(config['stations']['stla'])
+    t_std, b_std = (np.broadcast_to(np.asarray(v, float), n) for v in (t_std, b_std))
+    if (t_std <= 0).any() or (b_std <= 0).any():
+        raise ValueError('t_std and b_std must be larger than zero')
+
+    times = [(t, pred[i], t_std[i], f'{name} at station {i + 1}') for name, use, pred in (('t_p', use_p, t_p), ('t_s', use_s, t_s)) if use
+             for i, t in enumerate(_measured(config, name)) if t is not None]
+    bazs = [(b, baz[i], b_std[i]) for i, b in enumerate(_measured(config, 'b')) if use_b and b is not None]
+    if not times and not bazs:
+        raise ValueError('No measurements to use: check [data] in the configuration, and use_p, use_s and use_b')
+
+    shape = t_p.shape[1:]
+    misfit, best_t0, weight, t_ref = np.zeros(shape), np.zeros(shape), 0.0, None
+    if times:
+        t_ref = times[0][0]
+        for t, pred, std, name in times:
+            if np.isnan(pred).any():
+                raise ValueError(f'No arrival is predicted for {name} from part of the grid. Remove the measurement, or change the phases '
+                                 'in make_model_file')
+            best_t0 += (t - t_ref - pred) / std ** 2                # the origin time that each arrival asks for
+            weight += 1 / std ** 2
+        best_t0 /= weight
+        for t, pred, std, _ in times:
+            misfit += ((t - t_ref - pred - best_t0) / std) ** 2
+    for b, pred, std in bazs:
+        misfit += (((b - pred + 180) % 360 - 180)[:, :, None] / std) ** 2
+    return misfit, best_t0, weight, t_ref
+
+
+def _weights(x):
+    '''Integration weights (trapezoidal rule); 1 for a single value'''
+    return np.ones(1) if len(x) == 1 else np.gradient(x) * np.r_[0.5, np.ones(len(x) - 2), 0.5]
+
+
+def _credibility(density, weight):
+    '''For each cell, the probability contained in all cells that are at least as probable'''
+    order = np.argsort(density, axis=None)[::-1]
+    mass = (density * weight).ravel()[order]
+    out = np.empty(density.size)
+    out[order] = np.cumsum(mass) / mass.sum()
+    return out.reshape(density.shape)
+
+
+class Location:
+    '''
+    The result of pgs.locate
+
+    lats, lons, depths: the grid
+    pdf: probability density [N_lat, N_lon, N_d], integrated over origin time
+    latitude, longitude, depth, origin_time: the most probable source (depth and origin_time are None if not resolved)
+    '''
+
+    def __init__(self, config, misfit, best_t0, weight, t_ref):
+        self.config, self._t0, self._weight, self._t_ref = config, best_t0, weight, t_ref
+        self.lons, self.lats, self.depths = _axes(config)
+        self._w = _weights(self.lats)[:, None, None] * np.cos(np.radians(self.lats))[:, None, None] * _weights(self.lons)[None, :, None] * _weights(self.depths)
+        pdf = np.exp(-0.5 * (misfit - misfit.min()))
+        self.pdf = pdf / (pdf * self._w).sum()
+        i, j, k = np.unravel_index(misfit.argmin(), misfit.shape)
+        self.latitude, self.longitude, self.best_misfit = float(self.lats[i]), float(self.lons[j]), float(misfit.min())
+        self.depth = float(self.depths[k]) if len(self.depths) == 1 or np.ptp(misfit[i, j]) > 1e-6 else None
+        self.origin_time = t_ref + float(best_t0[i, j, k]) if weight else None
+        edges = [name for name, a, axis in (('latitude', i, self.lats), ('longitude', j, self.lons)) if a in (0, len(axis) - 1)]
+        if edges:
+            warnings.warn(f'The most probable source is on the edge of the grid in {" and ".join(edges)}: consider larger bounds')
+
+    def marginal(self, *axes):
+        '''Probability density of one or two of 'lat', 'lon' and 'depth', integrated over the rest, e.g. marginal('lat', 'lon')'''
+        names = ['lat', 'lon', 'depth']
+        drop = tuple(i for i, n in enumerate(names) if n not in axes)
+        keep = [_weights(a) * (np.cos(np.radians(a)) if n == 'lat' else 1) for n, a in zip(names, (self.lats, self.lons, self.depths)) if n in axes]
+        out = (self.pdf * self._w).sum(axis=drop)
+        out = out / (keep[0] if len(keep) == 1 else keep[0][:, None] * keep[1])
+        order = [n for n in names if n in axes]
+        return out.T if list(axes) != order else out
+
+    def interval(self, axis, cred=0.9):
+        '''Interval of 'lat', 'lon' or 'depth' that leaves out equal probability on each side'''
+        values = dict(lat=self.lats, lon=self.lons, depth=self.depths)[axis]
+        return _interval(values, self.marginal(axis), cred)
+
+    def area(self, cred=0.9):
+        '''Area (km2) of the region that holds the probability cred'''
+        p = self.marginal('lat', 'lon')
+        w = (_weights(self.lats) * np.cos(np.radians(self.lats)))[:, None] * _weights(self.lons)
+        return float(w[_credibility(p, w) <= cred].sum() * (np.pi * GEOD.a / 180000) ** 2)
+
+    def origin_time_pdf(self, n=401):
+        '''Times (s after origin_time) and the probability density of the origin time, integrated over location'''
+        if not self._weight:
+            raise ValueError('The origin time is not resolved without arrival times')
+        mass, t0 = (self.pdf * self._w).ravel(), self._t0.ravel() - (self.origin_time - self._t_ref)
+        std = self._weight ** -0.5                                  # at any one location
+        keep = mass > mass.max() * 1e-8
+        t = np.linspace(t0[keep].min() - 4 * std, t0[keep].max() + 4 * std, n)
+        fine = np.linspace(t[0], t[-1], max(n, int(10 * (t[-1] - t[0]) / std)))
+        hist = np.histogram(t0, bins=np.r_[fine, 2 * fine[-1] - fine[-2]] - (fine[1] - fine[0]) / 2, weights=mass)[0]
+        pdf = np.interp(t, fine, gaussian_filter(hist, std / (fine[1] - fine[0]), mode='constant'))
+        mean, sd = (mass * t0).sum(), np.sqrt((mass * (t0 - (mass * t0).sum()) ** 2).sum() + std ** 2)
+        show = np.abs(t - mean) <= 5 * sd
+        return t[show], pdf[show] / (pdf * _weights(t)).sum()
+
+    def summary(self, cred=0.9):
+        '''Text describing the location and its uncertainty'''
+        pc, lines = f'{100 * cred:g}%', ['Most probable source, and the range that holds ' + f'{100 * cred:g}% of the probability:']
+        lines.append('  latitude     %.4f   (%.4f to %.4f)' % (self.latitude, *self.interval('lat', cred)))
+        lines.append('  longitude    %.4f   (%.4f to %.4f)' % (self.longitude, *self.interval('lon', cred)))
+        if len(self.depths) == 1:
+            lines.append(f'  depth        {self.depth:.1f} km (fixed)')
+        elif self.depth is None:
+            lines.append('  depth        not resolved')
         else:
-            if use_s_l:
-                if use_b_l:
-                    likl = likl * gaussian(res_s, t_std) * gaussian(res_b, b_std)
-                else:
-                    likl = likl * gaussian(res_s, t_std)
-            else:
-                if use_b_l:
-                    likl = likl * gaussian(res_b, b_std)
-    
-    return likl
+            lines.append('  depth        %.1f km   (%.1f to %.1f)' % (self.depth, *self.interval('depth', cred)))
+        if self.origin_time is None:
+            lines.append('  origin time  not resolved (no arrival times used)')
+        else:
+            t, p = self.origin_time_pdf()
+            lines.append('  origin time  %s   (%+.2f to %+.2f s)' % (self.origin_time, *_interval(t, p, cred)))
+        return '\n'.join(lines + [f'  {pc} region   {self.area(cred):.4g} km2'])
 
-def _get_likelihood_for_origintime(arg, N_lat, N_lon, N_d, t0s, t_p, t_s, t_a_p, t_a_s, t_std, use_p, use_s, b, b_a, use_b, b_std):
-    '''
-    Calls get_likelihood_for_event_hypothesis multiple times for each
-    event hypothesis for a specific origin time
-    '''
-    
-    t0 = t0s[arg]
-    
-    likl = np.zeros((N_lat, N_lon, N_d))
-    
-    for i in range(0, N_lat):
-        for j in range(0, N_lon):
-            for k in range(0, N_d):
-                likl[i,j,k] = _get_likelihood_for_event_hypothesis(i, j, k, t0, t_p, t_s, t_a_p, t_a_s, b, b_a, use_p, use_s, use_b, t_std, b_std)
-    
-    return likl
+    __str__ = __repr__ = summary
 
-def do_location(config, t_std=0.2, b_std=5, use_p = True, use_s=True, use_b=False,
-                threads_per_worker=1, n_workers=12):
-    '''
-    Performs location over a range of origin times t0s_in using travel time predictions (and spatial
-    grid nodes) defined in prediction_file, using station indices defined by stid_event and observed
-    (or synthetic) data
+    def plot(self, cred=0.9, true=None, **options):
+        '''
+        Draws the epicentre, depth sections if there is more than one depth, and the origin time. true is an optional
+        (latitude, longitude, depth) to mark. Other options are those of plot_marginal_distributions. Returns the figure.
+        '''
+        if true is not None:
+            options.update(plot_true=True, evla=true[0], evlo=true[1], evdp=true[2] if len(true) > 2 else None)
+        sections = None if len(self.depths) == 1 else (self.marginal('depth', 'lon'), self.marginal('lat', 'depth'))
+        time = self.origin_time_pdf() if self._weight else None
+        label = f'origin time (s after {self.origin_time.strftime("%Y-%m-%d %H:%M:%S.%f")[:-4]})' if self._weight else ''
+        return _plot_marginals(self.config, self.marginal('lat', 'lon'), sections, time, label, cred=cred, **options)
 
-    Optional parameters include the allowed standard deviation in arrival time, s_std_in, and
-    Boolean flags that indicate whether to use P waves and/or S waves
+
+def _interval(x, pdf, cred):
+    if len(x) == 1:
+        return float(x[0]), float(x[0])
+    c = np.r_[0, np.cumsum(0.5 * (pdf[1:] + pdf[:-1]) * np.diff(x))]
+    return tuple(float(v) for v in np.interp([0.5 - cred / 2, 0.5 + cred / 2], c / c[-1], x))
+
+
+def locate(config, t_std=0.2, b_std=5, use_p=True, use_s=True, use_b=True):
+    '''
+    Locates an event and returns a Location, which can be printed and plotted
+
+    config is a TOML file name or a dictionary. A [time-grid] is not needed and is ignored: the origin time is
+    integrated exactly, with no limits on it.
+    t_std and b_std are the standard deviations of arrival times (s) and backazimuths (degrees): one number, or a list with
+    one for each station
+    use_p, use_s and use_b say which measurements to use, where there are any
+    '''
+    config = load_config(config)
+    return Location(config, *_misfit(config, t_std, b_std, use_p, use_s, use_b))
+
+
+def do_location(config, t_std=0.2, b_std=5, use_p=True, use_s=True, use_b=False, threads_per_worker=None, n_workers=None):
+    '''
+    Computes the likelihood at every origin time of the [time-grid] and every grid node. locate is faster and simpler
+    unless this array is needed.
 
     Output:
-    likl is a 4D matrix of likelihoods with dimensions [N_origin times, N_lat, N_lon, N_d]
+    likl is a 4D matrix with dimensions [N_origin times, N_lat, N_lon, N_d], scaled so that its largest value is 1
+
+    (threads_per_worker and n_workers are no longer used)
     '''
+    config = load_config(config)
+    misfit, best_t0, weight, t_ref = _misfit(config, t_std, b_std, use_p, use_s, use_b)
+    t0s = _origin_times(config)
+    t0 = np.zeros(len(t0s)) if t_ref is None else (t0s - date2num(t_ref.datetime)) * 86400
+    likl = misfit + weight * (t0[:, None, None, None] - best_t0) ** 2
+    likl -= likl.min()
+    likl *= -0.5
+    return np.exp(likl, out=likl)
 
-    # Reading data from prediction_file:
-    data = pickle.load(open(config['model_file'], 'rb'))
-    t_p = data[0]; t_s = data[1]; b = data[2]
 
-    # Reading parameters from configuration:
-    bounds = config['grid']['bounds']; N_lon = config['grid']['N_lon']
-    N_lat = config['grid']['N_lat']; N_d = config['grid']['N_d']
-    t_start = date2num(UTCDateTime(config['time-grid']['t_start']).datetime)
-    t_end = date2num(UTCDateTime(config['time-grid']['t_end']).datetime)
-    t0s = np.linspace(t_start,t_end,config['time-grid']['N_t'])
-
-    # Process P-wave arrival times
-    t_a_p = []
-    if ('data' in config and 
-        't_p' in config['data'] and 
-        config['data']['t_p'] is not None):
-        for t_p_i in config['data']['t_p']:
-            if t_p_i == '':
-                t_a_p.append(None)
-            else:
-                t_a_p.append(date2num(UTCDateTime(t_p_i).datetime))
-    else:
-        print("No P-wave arrival time data available")
-        t_a_p = [None] * len(config['stations']['stla'])
-
-    # Process S-wave arrival times 
-    t_a_s = []
-    if ('data' in config and 
-        't_s' in config['data'] and 
-        config['data']['t_s'] is not None):
-        for t_s_i in config['data']['t_s']:
-            if t_s_i == '':
-                t_a_s.append(None)
-            else:
-                t_a_s.append(date2num(UTCDateTime(t_s_i).datetime))
-    else:
-        print("No S-wave arrival time data available")
-        t_a_s = [None] * len(config['stations']['stla'])
-
-    # Process backazimuth data
-    b_a = []
-    if ('data' in config and 
-        'b' in config['data'] and 
-        config['data']['b'] is not None):
-        for b_i in config['data']['b']:
-            if b_i == '':
-                b_a.append(None)
-            else:
-                b_a.append(float(b_i))
-    else:
-        print("No backazimuth data available")
-        b_a = [None] * len(config['stations']['stla'])
-    
-    # Create and manage client with context manager
-    with Client(threads_per_worker=threads_per_worker, n_workers=n_workers) as client:
-        lazy_results = []
-        for i in range(0, len(t0s)):
-            lazy_result = dask.delayed(_get_likelihood_for_origintime)(
-                i, N_lat, N_lon, N_d, t0s, t_p, t_s, t_a_p, t_a_s, 
-                t_std, use_p, use_s, b, b_a, use_b, b_std)
-            lazy_results.append(lazy_result)
-        
-        # Running loop with dask
-        res = dask.compute(*lazy_results)
-        likl = np.array(res)
-
-    return likl
-
-def fix_event_to_gridnode(evla, evlo, evdp, evt0, t0s, prediction_file):
+def fix_event_to_gridnode(evla, evlo, evdp, evt0, t0s, config):
     '''
     Returns the nearest grid node solution for a synthetic event
 
     (Useful for testing synthetic simulations)
     '''
+    lons, lats, z = _axes(load_config(config))
+    return tuple(a[np.argmin(np.abs(a - v))] for a, v in ((lats, evla), (lons, evlo), (z, evdp), (np.asarray(t0s), evt0)))
 
-    # Reading data from prediction_file:
-    data = pickle.load(open(prediction_file, 'rb'))
-    t_p = data[0]; t_s = data[1]; b = data[2]; bounds = data[3]; N_lon = data[4]; N_lat = data[5]; N_d = data[6]
-    lons = np.linspace(bounds[0], bounds[1], N_lon)
-    lats = np.linspace(bounds[2], bounds[3], N_lat)
-    z = np.linspace(bounds[4], bounds[5], N_d)
-
-    evla = lats[np.argmin(np.abs(lats - evla))]
-    evlo = lons[np.argmin(np.abs(lons - evlo))]
-    evdp = z[np.argmin(np.abs(z - evdp))]
-    evt0 = t0s[np.argmin(np.abs(t0s - evt0))]
-
-    return evla, evlo, evdp, evt0
 
 def print_maximum_likelihood_solution(config, likl, is_celerity=0.3):
     '''
     Prints the maximum likelihood solution
 
-    If only infrasound backazimuths are used, but infrasound arrival times
-    are provided in config then the origin time is estimated using the maximum
-    likelihood location, infrasound arrival times, and a fixed infrasound
-    celerity of is_celerity.
+    If only infrasound backazimuths are used, but infrasound arrival times (t_i) are provided in config then the origin time is
+    estimated using the maximum likelihood location, infrasound arrival times, and a fixed infrasound celerity of is_celerity.
     '''
-
-    data = pickle.load(open(config['model_file'], 'rb'))
-    t_p = data[0]; t_s = data[1]; b = data[2]
-
-    bounds = config['grid']['bounds']; N_lon = config['grid']['N_lon']
-    N_lat = config['grid']['N_lat']; N_d = config['grid']['N_d']
-    lons = np.linspace(bounds[0], bounds[1], N_lon)
-    lats = np.linspace(bounds[2], bounds[3], N_lat)
-    z = np.linspace(bounds[4], bounds[5], N_d)
-
-    t_start = date2num(UTCDateTime(config['time-grid']['t_start']).datetime)
-    t_end = date2num(UTCDateTime(config['time-grid']['t_end']).datetime)
-    t0s = np.linspace(t_start,t_end,config['time-grid']['N_t'])
-
+    config = load_config(config)
+    lons, lats, z = _axes(config)
     k_, i_, j_, l_ = np.unravel_index(likl.argmax(), likl.shape)
-
-    # Checking to see if origin time and depth are resolved in the likelihood function:
-    is_likl_same_all_times = np.std(likl[:, i_, j_, l_]) == 0
-    is_likl_same_all_depths = np.std(likl[k_, i_, j_, :]) == 0
-
     print('Optimal event hypothesis:')
     print('latitude =', lats[i_])
     print('longitude =', lons[j_])
-    if is_likl_same_all_depths:
+    if len(z) > 1 and np.ptp(likl[k_, i_, j_, :]) < 1e-9 * likl.max():
         print('Depth not resolved')
     else:
         print('Depth =', z[l_])
-    if is_likl_same_all_times:
-        # Extracting location information:
-        stlas = config['stations']['stla']
-        stlos = config['stations']['stlo']
-        otimes = []
+    if likl.shape[0] == 1 or np.ptp(likl[:, i_, j_, l_]) >= 1e-9 * likl.max():
+        print('Time =', num2date(_origin_times(config)[k_]))
+        return
+    dist, _ = _distances_backazimuths(np.array([[lons[j_]]]), np.array([[lats[i_]]]), config['stations']['stlo'], config['stations']['stla'])
+    otimes = [(t - d / is_celerity).timestamp for t, d in zip(_measured(config, 't_i'), dist.ravel()) if t is not None]
+    print(f'Time (est. from infrasound) = {UTCDateTime(np.mean(otimes))}' if otimes else 'Time not resolved')
 
-        # Check if t_i exists in config and has correct length
-        if ('data' in config and 
-            't_i' in config['data'] and 
-            len(config['data']['t_i']) == len(stlas)):
-            
-            itimes = config['data']['t_i']
-            for index in range(len(stlas)):
-                stla = stlas[index]
-                stlo = stlos[index]
-                itime = UTCDateTime(itimes[index])
-                
-                # Get distance in degrees and km
-                dist_deg = locations2degrees(lats[i_], lons[j_], stla, stlo)
-                dist_km = degrees2kilometers(dist_deg)
 
-                # Calculate travel time and origin time
-                travel_time_s = dist_km / is_celerity
-                origin_time = itime - travel_time_s
-                otimes.append(origin_time)
-            
-            # Calculate mean origin time only if we have data
-            timestamps = [ot.timestamp for ot in otimes]
-            mean_timestamp = np.mean(timestamps)
-            mean_origin_time = UTCDateTime(mean_timestamp)
-            print(f"Time (est. from infrasound) = {mean_origin_time}")
-        else:
-            print('Time not resolved')
-    else:
-        print('Time =', num2date(t0s[k_]))
+# ---------------------------------------------------------------------------------------------------------------------
+# Figures
+# ---------------------------------------------------------------------------------------------------------------------
 
-def contour_threshold(marg_p, lons, lats, cred=0.95, n_trials=1000):
+def _marginalize(config, likl):
+    '''Probability densities [lat, lon], [depth, lon] and [lat, depth] from a 4D likelihood'''
+    lons, lats, z = _axes(config)
+    w_lon, w_lat, w_z = _weights(lons), _weights(lats), _weights(z)
+    p = np.tensordot(_weights(_origin_times(config)), likl, axes=1)
+    p = p / np.einsum('ijk,i,j,k', p, w_lat, w_lon, w_z)
+    return p @ w_z, np.einsum('ijk,i->kj', p, w_lat), np.einsum('ijk,j->ik', p, w_lon)
+
+
+def contour_threshold(marg_p, lons, lats, cred=0.95, n_trials=None):
     '''
-    Computes the threshold of the marginal posterior distribution, marg_p, given a specified
-    credibility, cred, and a number of trials (affects the precision)
+    Computes the value of the marginal distribution marg_p [N_lats, N_lons] on the edge of the region that holds the
+    probability cred (n_trials is no longer used)
     '''
+    c = _credibility(marg_p, _weights(np.asarray(lats))[:, None] * _weights(np.asarray(lons)))
+    return marg_p[c <= cred].min() if (c <= cred).any() else 0.999 * marg_p.max()
 
-    marg_p_trial_thresholds = np.linspace(0, np.max(marg_p)/2, n_trials)
-    vols = np.zeros(len(marg_p_trial_thresholds))
-    for i in range(0, len(marg_p_trial_thresholds)):
-        marg_p_i = marg_p.copy()
-        marg_p_i[marg_p_i < marg_p_trial_thresholds[i]] = 0.
-        vols[i] = simps(simps(marg_p_i, lats), lons)
-    i = np.argmin(np.abs(vols - cred))
-    
-    return marg_p_trial_thresholds[i]
 
-def plot_marginal_distributions(config, likl, aspect1=None, aspect2=None,
-                             cmap='hot_r', scale_bar_length=5, scale_bar_position=(0.85,0.05),
-                             override_extent=None, plot_maxlikl=False, plot_baz=True,
-                             plot_true=False, evla=None, evlo=None, evdp=None, 
-                             plot_credibility=True, cred=0.95, do_smoothing=False, smoothing_width=1,
-                             shp_file=None):
-    '''
-    Plots the full 3D marginal distribution over location and depth
-    '''
+def _shade(ax, x, y, p, cmap, cred, plot_credibility=True, smoothing=None, **kw):
+    if smoothing:
+        p = gaussian_filter(p, smoothing)
+    ax.pcolormesh(x, y, p, cmap=plt.get_cmap(cmap), shading='nearest', **kw)
+    if plot_credibility and np.ptp(p) > 0:
+        ax.contour(x, y, p, [contour_threshold(p, x, y, cred=cred)], colors=['k'], **kw)
+    return p
 
-    
-    g = Geod(ellps='sphere')
 
-    # Reading data from prediction_file:
-    data = pickle.load(open(config['model_file'], 'rb'))
-    t_p = data[0]; t_s = data[1]; b = data[2]
+def _cross(ax, x, y, style):
+    for v, line in ((x, ax.axvline), (y, ax.axhline)):
+        if v is not None:
+            line(v, color=style[0], ls='--', lw=1)
 
-    # Reading parameters from configuration:
-    bounds = config['grid']['bounds']; N_lon = config['grid']['N_lon']
-    N_lat = config['grid']['N_lat']; N_d = config['grid']['N_d']
-    t_start = date2num(UTCDateTime(config['time-grid']['t_start']).datetime)
-    t_end = date2num(UTCDateTime(config['time-grid']['t_end']).datetime)
-    t0s = np.linspace(t_start,t_end,config['time-grid']['N_t'])
-    stla = config['stations']['stla']
-    stlo = config['stations']['stlo']
 
-    baz = []
-    for b_i in config['data']['b']:
-        if b_i == '':
-            baz.append(None)
-        else:
-            baz.append(float(b_i))
-    
-    lons = np.linspace(bounds[0], bounds[1], N_lon)
-    lats = np.linspace(bounds[2], bounds[3], N_lat)
-    x, y = np.meshgrid(lons, lats)
-    z = np.linspace(bounds[4], bounds[5], N_d)
-
-    # ---------
-    fig = plt.figure(figsize=(8, 6))
-    ax2 = plt.subplot2grid((4, 3), (1, 0), rowspan=2, colspan=2, projection=ccrs.PlateCarree())
-    # ---------
-
-    # Numerical integration origin times and depths (computing 2D marginal distribution):
-    likl_orig = likl.copy()
-    likl = np.squeeze(likl_orig)
-    if len(likl.shape) == 4:
-        # likl has dims [times, lons, lats, depths]
-        likl = simps(likl, t0s, axis=0)
-        likl = simps(likl, z, axis=2)
-    elif len(likl.shape) == 3:
-        # likl has dims [times, lons, lats]
-        likl = simps(likl, t0s, axis=0)
-    else:
-        return None
-    
-    # Normalizing the marginal distribution to unity:
-    likl = likl / simps(simps(likl, lats), lons)
-
-    if do_smoothing:
-        likl = gaussian_filter(likl, smoothing_width)
-    
-    i_, j_ = np.unravel_index(likl.argmax(), likl.shape)
-
-    #fig = plt.figure(figsize=(8, 6))
-
-    #ax2 = plt.axes(projection=ccrs.PlateCarree())
-    
-    for i in range(0, len(stla)):
-        ax2.plot(stlo[i], stla[i], marker='^', color='w', mec='k', mew=1,
-                transform=ccrs.Geodetic())
-        if plot_baz:
-            if baz[i] is not None:
-                lons_along_gcpath = [stlo[i]]
-                lats_along_gcpath = [stla[i]]
-                for j in range(1, 1000):
-                    fwd = g.fwd(stlo[i], stla[i], baz[i], j * 1000)
-                    lons_along_gcpath.append(fwd[0])
-                    lats_along_gcpath.append(fwd[1])
-                ax2.plot(lons_along_gcpath, lats_along_gcpath, linewidth=0.4, color='r', transform=ccrs.Geodetic())
-    
-    for i in range(0, len(stla)):
-        ax2.plot(stlo[i], stla[i], marker='^', color='w', mec='k', mew=1,
-                transform=ccrs.Geodetic())
+def _map(ax, config, p, cmap='hot_r', scale_bar_length=5, scale_bar_position=(0.85, 0.05), override_extent=None, plot_maxlikl=False,
+         plot_baz=True, plot_true=False, evla=None, evlo=None, plot_credibility=True, cred=0.95, smoothing=None,
+         plot_is_stations=True, plot_s_stations=True, shp_file=None, baz=None):
+    '''Draws the distribution p [lat, lon] with stations, coast, borders and scale. Returns p as drawn (smoothed).'''
+    pc = ccrs.PlateCarree()
+    lons, lats, _ = _axes(config)
+    ax.set_extent(override_extent or config['grid']['bounds'][:4], crs=pc)
     if shp_file is not None:
-        shp = shapereader.Reader(shp_file)
-        for record, geometry in zip(shp.records(), shp.geometries()):
-            ax2.add_geometries([geometry], ccrs.PlateCarree(), facecolor='lightgray', alpha=0.3,
-                            edgecolor='black')
+        ax.add_geometries(shapereader.Reader(shp_file).geometries(), pc, facecolor='lightgray', alpha=0.3, edgecolor='black')
     else:
-        ax2.coastlines(resolution='10m')
-    ax2.pcolormesh(x-np.diff(lons)[0]/2, y-np.diff(lats)[0]/2, likl[:,:], transform=ccrs.PlateCarree(),
-                cmap=plt.get_cmap(cmap))
-    if plot_credibility:
-        ax2.contour(lons, lats, likl, [contour_threshold(likl, lons, lats, cred=cred)], colors=['k'], 
-                    transform=ccrs.PlateCarree())
+        ax.coastlines(resolution='10m')
+    ax.add_feature(cfeature.NaturalEarthFeature(category='cultural', name='admin_0_boundary_lines_land', scale='10m',
+                                                facecolor='none', edgecolor='grey', linewidth=1))
+    p = _shade(ax, lons, lats, p, cmap, cred, plot_credibility, smoothing, transform=pc)
+    for lo, la, b in zip(config['stations']['stlo'], config['stations']['stla'], _measured(config, 'b') if baz is None else baz):
+        if plot_is_stations if b is not None else plot_s_stations:
+            ax.plot(lo, la, marker='^', color='k' if b is None else 'w', mec='k', mew=1, transform=pc, zorder=5)
+        if plot_baz and b is not None:
+            n = 1000
+            x, y, _ = GEOD.fwd(np.full(n, lo), np.full(n, la), np.full(n, b), np.arange(n) * 1000.)
+            ax.plot(x, y, linewidth=0.4, color='r', transform=pc)
     if plot_true:
-        if override_extent:
-            ax2.plot([override_extent[0], override_extent[1]], [evla, evla], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([evlo, evlo], [override_extent[2], override_extent[3]], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
-        else:
-            ax2.plot([np.min(lons), np.max(lons)], [evla, evla], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([evlo, evlo], [np.min(lats), np.max(lats)], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
+        _cross(ax, evlo, evla, 'b')
     if plot_maxlikl:
-        if override_extent:
-            ax2.plot([override_extent[0], override_extent[1]], [lats[i_], lats[i_]], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([lons[j_], lons[j_]], [override_extent[2], override_extent[3]], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-        else:
-            ax2.plot([np.min(lons), np.max(lons)], [lats[i_], lats[i_]], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([lons[j_], lons[j_]], [np.min(lats), np.max(lats)], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-    ax2.set_extent([bounds[0], bounds[1], bounds[2], bounds[3]])
-    if override_extent is not None:
-        ax2.set_extent([override_extent[0], override_extent[1], override_extent[2], override_extent[3]])
-    scale_bar(ax2, scale_bar_length, location=scale_bar_position)
-
-    borders = cfeature.NaturalEarthFeature(category='cultural', name='admin_0_boundary_lines_land', scale='10m',
-                                      facecolor='none', edgecolor='grey', linewidth=1)
-    ax2.add_feature(borders)
-    gl = ax2.gridlines(draw_labels=True)
-    gl.xlabels_top = False
-    gl.ylabels_right = False
-    # ---------
+        i, j = np.unravel_index(p.argmax(), p.shape)
+        _cross(ax, lons[j], lats[i], 'r')
+    ax.set_extent(override_extent or config['grid']['bounds'][:4], crs=pc)
+    scale_bar(ax, scale_bar_length, location=scale_bar_position)
+    gl = ax.gridlines(draw_labels=True, linewidth=0.5, alpha=0.5)
+    gl.right_labels = gl.bottom_labels = False
+    return p
 
 
+def _plot_marginals(config, epicentre, sections=None, time=None, time_label='', cred=0.95, do_smoothing=False, smoothing_width=1,
+                    evdp=None, cmap='hot_r', **options):
+    '''Map, with depth sections [depth, lon] and [lat, depth] lined up with it if given, and the origin time if given'''
+    smoothing = smoothing_width if do_smoothing else None
+    lons, lats, z = _axes(config)
+    fig = plt.figure(figsize=(8, 8 if sections else 7))
+    ax = fig.add_axes([0.1, 0.38 if sections else 0.25, 0.62 if sections else 0.82, 0.54 if sections else 0.68], projection=ccrs.PlateCarree())
+    options.setdefault('scale_bar_length', None)
+    _map(ax, config, epicentre, cmap=cmap, cred=cred, smoothing=smoothing, **options)
+    fig.canvas.draw()                                               # the map takes its final shape here
+    box, extent = ax.get_position(), options.get('override_extent') or config['grid']['bounds'][:4]
+    low = box.y0
+    if sections:
+        below, right = fig.add_axes([box.x0, box.y0 - 0.17, box.width, 0.15]), fig.add_axes([box.x1 + 0.02, box.y0, 0.2, box.height])
+        low = box.y0 - 0.17
+        shade = dict(cmap=cmap, cred=cred, smoothing=smoothing, plot_credibility=options.get('plot_credibility', True))
+        _shade(below, lons, z, sections[0], **shade)
+        _shade(right, z, lats, sections[1], **shade)
+        below.set(xlim=extent[:2], ylim=(z[-1], z[0]), ylabel='depth (km)', xticklabels=[])
+        right.set(ylim=extent[2:], xlim=(z[0], z[-1]), xlabel='depth (km)', yticklabels=[])
+        if options.get('plot_true'):
+            _cross(below, options.get('evlo'), evdp, 'b')
+            _cross(right, evdp, options.get('evla'), 'b')
+    if time is not None:
+        ax_t = fig.add_axes([box.x0, low - 0.14, box.width, 0.09])
+        ax_t.fill_between(*time, color='0.85')
+        ax_t.plot(*time, 'k', lw=1)
+        ax_t.set(yticks=[], ylim=(0, None), xlim=(time[0][0], time[0][-1]), xlabel=time_label)
+        ax_t.spines[['top', 'left', 'right']].set_visible(False)
+    return fig
 
 
+def plot_marginal_distributions(config, likl, aspect1=None, aspect2=None, **options):
+    '''
+    Plots the marginal distributions over epicentre and depth, given the output of do_location
+
+    Options: cmap, scale_bar_length (km), scale_bar_position, override_extent [lon0, lon1, lat0, lat1], plot_maxlikl, plot_baz,
+    plot_true with evla, evlo and evdp, plot_credibility, cred, do_smoothing, smoothing_width, shp_file, plot_is_stations,
+    plot_s_stations
+
+    The panels line up by themselves: aspect1 and aspect2 are no longer used.
+    '''
+    config = load_config(config)
+    epicentre, depth_lon, lat_depth = _marginalize(config, likl)
+    _plot_marginals(config, epicentre, (depth_lon, lat_depth) if config['grid']['N_d'] > 1 else None, **options)
 
 
-    ax4 = plt.subplot2grid((4, 3), (3, 0), colspan=2)
-    if aspect2 is not None:
-        ax4.set_aspect(aspect2)
-    
-    likl = np.squeeze(likl_orig).copy()
-    if len(likl.shape) == 4:
-        # likl has dims [times, lons, lats, depths]
-        likl = simps(likl, t0s, axis=0)
-        likl = simps(likl, lons, axis=0)
-    elif len(likl.shape) == 3:
-        # likl has dims [times, lons, lats]
-        likl = simps(likl, t0s, axis=0)
-    else:
-        return None
-    
-    # Normalizing the marginal distribution to unity:
-    likl = likl / simps(simps(likl, z), lats)
-
-    if do_smoothing:
-        likl = gaussian_filter(likl, smoothing_width)
-    
-    i_, j_ = np.unravel_index(likl.argmax(), likl.shape)
-
-    # ---------
-    #pdb.set_trace()
-    plt.pcolormesh(lons, -z, likl.transpose(), cmap=plt.get_cmap(cmap))
-    #pdb.set_trace()
-    #plt.pcolormesh(lats, z, likl[:,:], cmap=plt.get_cmap(cmap))
-    plt.contour(lons, -z, likl.transpose(), [contour_threshold(likl, lats, z, cred=cred)], colors=['k'])
-
+def plot_marginal_distribution2D_Depth(config, likl, cmap='hot_r', cred=0.95, do_smoothing=False, smoothing_width=1, plot_credibility=True,
+                                       plot_true=False, evlo=None, evdp=None, **unused):
+    '''
+    Plots the marginal distribution over longitude and depth, integrating over origin time and latitude. Returns it as
+    [N_lon, N_d].
+    '''
+    config = load_config(config)
+    lons, _, z = _axes(config)
+    if len(z) == 1:
+        raise ValueError('The grid has a single depth')
+    fig, ax = plt.subplots()
+    p = _shade(ax, lons, z, _marginalize(config, likl)[1], cmap, cred, plot_credibility, smoothing_width if do_smoothing else None)
     if plot_true:
-        ax4.plot([evlo, evlo], [np.min(-z), np.max(-z)], 'b--', lw=1)
-        ax4.plot([np.min(lons), np.max(lons)], [-evdp, -evdp], 'b--', lw=1)
-    
-    #plt.show()
-    # ---------
+        _cross(ax, evlo, evdp, 'b')
+    ax.set(xlabel='longitude', ylabel='depth (km)', ylim=(z[-1], z[0]))
+    return p.T
 
 
-
-
-
-    ax3 = plt.subplot2grid((4, 3), (1, 2), rowspan=2)
-    if aspect1 is not None:
-        ax3.set_aspect(aspect1)
-    
-    likl = np.squeeze(likl_orig).copy()
-    if len(likl.shape) == 4:
-        # likl has dims [times, lons, lats, depths]
-        likl = simps(likl, t0s, axis=0)
-        likl = simps(likl, lats, axis=1)
-    elif len(likl.shape) == 3:
-        # likl has dims [times, lons, lats]
-        likl = simps(likl, t0s, axis=0)
-    else:
-        return None
-    
-    # Normalizing the marginal distribution to unity:
-    likl = likl / simps(simps(likl, z), lons)
-
-    if do_smoothing:
-        likl = gaussian_filter(likl, smoothing_width)
-    
-    i_, j_ = np.unravel_index(likl.argmax(), likl.shape)
-
-    # ---------
-    #pdb.set_trace()
-    #plt.pcolormesh(lats, -z, likl.transpose(), cmap=plt.get_cmap(cmap))
-    plt.pcolormesh(z, lats, likl, cmap=plt.get_cmap(cmap))
-    plt.contour(z, lats, likl, [contour_threshold(likl, lons, z, cred=cred)], colors=['k'])
-
-    if plot_true:
-        ax3.plot([np.min(z), np.max(z)], [evla, evla], 'b--', lw=1)
-        ax3.plot([evdp, evdp], [np.min(lats), np.max(lats)], 'b--', lw=1)
-    
-    #plt.show()
-    # ---------
-    plt.setp(ax3.get_yticklabels(), visible=False)
-    plt.setp(ax4.get_xticklabels(), visible=False)
-    #return likl
-
-def plot_marginal_distribution2D_Depth(config, likl, aspect1=None, aspect2=None,
-                             cmap='hot_r', scale_bar_length=5, scale_bar_position=(0.85,0.05),
-                             override_extent=None, plot_maxlikl=False, plot_baz=True,
-                             plot_true=False, evla=None, evlo=None, evdp=None, 
-                             plot_credibility=True, cred=0.95, do_smoothing=False, smoothing_width=1):
+def plot_marginal_distribution2D(config, likl, aspect1=None, aspect2=None, evdp=None, do_smoothing=False, smoothing_width=1, **options):
     '''
-    Plots the 2D marginal posterior distribution over location by integrating over
-    origin time and depth
+    Plots the 2D marginal posterior distribution over location by integrating over origin time and depth, and returns it as
+    [N_lat, N_lon]. Options are those of plot_marginal_distributions.
     '''
+    config = load_config(config)
+    plt.figure(figsize=(8, 6))
+    return _map(plt.axes(projection=ccrs.PlateCarree()), config, _marginalize(config, likl)[0],
+                smoothing=smoothing_width if do_smoothing else None, **options)
 
-    g = Geod(ellps='sphere')
 
-    # Reading data from prediction_file:
-    data = pickle.load(open(config['model_file'], 'rb'))
-    t_p = data[0]; t_s = data[1]; b = data[2]
-
-    # Reading parameters from configuration:
-    bounds = config['grid']['bounds']; N_lon = config['grid']['N_lon']
-    N_lat = config['grid']['N_lat']; N_d = config['grid']['N_d']
-    t_start = date2num(UTCDateTime(config['time-grid']['t_start']).datetime)
-    t_end = date2num(UTCDateTime(config['time-grid']['t_end']).datetime)
-    t0s = np.linspace(t_start,t_end,config['time-grid']['N_t'])
-    stla = config['stations']['stla']
-    stlo = config['stations']['stlo']
-
-    baz = []
-    for b_i in config['data']['b']:
-        if b_i == '':
-            baz.append(None)
-        else:
-            baz.append(float(b_i))
-    
-    lons = np.linspace(bounds[0], bounds[1], N_lon)
-    lats = np.linspace(bounds[2], bounds[3], N_lat)
-    x, y = np.meshgrid(lons, lats)
-    z = np.linspace(bounds[4], bounds[5], N_d)
-
-    # Numerical integration origin times and depths (computing 2D marginal distribution):
-    likl = np.squeeze(likl)
-    if len(likl.shape) == 4:
-        # likl has dims [times, lons, lats, depths]
-        likl = simps(likl, t0s, axis=0)
-        likl = simps(likl, lons, axis=0)
-    elif len(likl.shape) == 3:
-        # likl has dims [times, lons, lats]
-        likl = simps(likl, t0s, axis=0)
-    else:
-        return None
-    
-    # Normalizing the marginal distribution to unity:
-    likl = likl / simps(simps(likl, z), lats)
-
-    if do_smoothing:
-        likl = gaussian_filter(likl, smoothing_width)
-    
-    i_, j_ = np.unravel_index(likl.argmax(), likl.shape)
-
-    # ---------
-    #pdb.set_trace()
-    plt.pcolormesh(lons, -z, likl.transpose(), cmap=plt.get_cmap(cmap))
-    #pdb.set_trace()
-    #plt.pcolormesh(lats, z, likl[:,:], cmap=plt.get_cmap(cmap))
-    plt.contour(lons, -z, likl.transpose(), [contour_threshold(likl, lats, z, cred=cred)], colors=['k'])
-    plt.show()
-    # ---------
-
-    return likl
-
-def plot_marginal_distribution2D(config, likl, aspect1=None, aspect2=None,
-                             cmap='hot_r', scale_bar_length=5, scale_bar_position=(0.85,0.05),
-                             override_extent=None, plot_maxlikl=False, plot_baz=True,
-                             plot_true=False, evla=None, evlo=None, evdp=None, 
-                             plot_credibility=True, cred=0.95, do_smoothing=False, smoothing_width=1,
-                             plot_is_stations=True, plot_s_stations=True, shp_file=None):
-    '''
-    Plots the 2D marginal posterior distribution over location by integrating over
-    origin time and depth
-    '''
-
-    g = Geod(ellps='sphere')
-
-    # Reading data from prediction_file:
-    data = pickle.load(open(config['model_file'], 'rb'))
-    t_p = data[0]; t_s = data[1]; b = data[2]
-
-    # Reading parameters from configuration:
-    bounds = config['grid']['bounds']; N_lon = config['grid']['N_lon']
-    N_lat = config['grid']['N_lat']; N_d = config['grid']['N_d']
-    t_start = date2num(UTCDateTime(config['time-grid']['t_start']).datetime)
-    t_end = date2num(UTCDateTime(config['time-grid']['t_end']).datetime)
-    t0s = np.linspace(t_start,t_end,config['time-grid']['N_t'])
-    stla = config['stations']['stla']
-    stlo = config['stations']['stlo']
-
-    baz = []
-    for b_i in config['data']['b']:
-        if b_i == '':
-            baz.append(None)
-        else:
-            baz.append(float(b_i))
-    
-    #pdb.set_trace()
-
-    lons = np.linspace(bounds[0], bounds[1], N_lon)
-    lats = np.linspace(bounds[2], bounds[3], N_lat)
-    x, y = np.meshgrid(lons, lats)
-    z = np.linspace(bounds[4], bounds[5], N_d)
-
-    # Numerical integration origin times and depths (computing 2D marginal distribution):
-    likl = np.squeeze(likl)
-    if len(likl.shape) == 4:
-        # likl has dims [times, lons, lats, depths]
-        likl = simps(likl, t0s, axis=0)
-        likl = simps(likl, z, axis=2)
-    elif len(likl.shape) == 3:
-        # likl has dims [times, lons, lats]
-        likl = simps(likl, t0s, axis=0)
-    else:
-        return None
-    
-    # Normalizing the marginal distribution to unity:
-    likl = likl / simps(simps(likl, lats), lons)
-
-    if do_smoothing:
-        likl = gaussian_filter(likl, smoothing_width)
-    
-    i_, j_ = np.unravel_index(likl.argmax(), likl.shape)
-
-    fig = plt.figure(figsize=(8, 6))
-
-    ax2 = plt.axes(projection=ccrs.PlateCarree())
-    
-    if shp_file is not None:
-        shp = shapereader.Reader(shp_file)
-        for record, geometry in zip(shp.records(), shp.geometries()):
-            ax2.add_geometries([geometry], ccrs.PlateCarree(), facecolor='lightgray', alpha=0.3,
-                            edgecolor='black')
-    else:
-        ax2.coastlines(resolution='10m')
-    
-    for i in range(0, len(stla)):
-        if baz[i] == None:
-            if plot_s_stations:
-                ax2.plot(stlo[i], stla[i], marker='^', color='k', mec='k', mew=1,
-                    transform=ccrs.Geodetic())
-        else:
-            if plot_is_stations:
-                ax2.plot(stlo[i], stla[i], marker='^', color='w', mec='k', mew=1,
-                        transform=ccrs.Geodetic())
-        if plot_baz:
-            if baz[i] is not None:
-                lons_along_gcpath = [stlo[i]]
-                lats_along_gcpath = [stla[i]]
-                for j in range(1, 1000):
-                    fwd = g.fwd(stlo[i], stla[i], baz[i], j * 1000)
-                    lons_along_gcpath.append(fwd[0])
-                    lats_along_gcpath.append(fwd[1])
-                ax2.plot(lons_along_gcpath, lats_along_gcpath, linewidth=0.4, color='r', transform=ccrs.Geodetic())
-    
-    #for i in range(0, len(stla)):
-    #    ax2.plot(stlo[i], stla[i], marker='^', color='w', mec='k', mew=1,
-    #            transform=ccrs.Geodetic())
-    ax2.pcolormesh(x-np.diff(lons)[0]/2, y-np.diff(lats)[0]/2, likl[:,:], transform=ccrs.PlateCarree(),
-                cmap=plt.get_cmap(cmap))
-    if plot_credibility:
-        ax2.contour(lons, lats, likl, [contour_threshold(likl, lons, lats, cred=cred)], colors=['k'], 
-                    transform=ccrs.PlateCarree())
-    if plot_true:
-        if override_extent:
-            ax2.plot([override_extent[0], override_extent[1]], [evla, evla], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([evlo, evlo], [override_extent[2], override_extent[3]], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
-        else:
-            ax2.plot([np.min(lons), np.max(lons)], [evla, evla], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([evlo, evlo], [np.min(lats), np.max(lats)], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
-    if plot_maxlikl:
-        if override_extent:
-            ax2.plot([override_extent[0], override_extent[1]], [lats[i_], lats[i_]], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([lons[j_], lons[j_]], [override_extent[2], override_extent[3]], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-        else:
-            ax2.plot([np.min(lons), np.max(lons)], [lats[i_], lats[i_]], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([lons[j_], lons[j_]], [np.min(lats), np.max(lats)], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-    ax2.set_extent([bounds[0], bounds[1], bounds[2], bounds[3]])
-    if override_extent is not None:
-        ax2.set_extent([override_extent[0], override_extent[1], override_extent[2], override_extent[3]])
-    scale_bar(ax2, scale_bar_length, location=scale_bar_position)
-    #ax2.coastlines(resolution='10m')
-    borders = cfeature.NaturalEarthFeature(category='cultural', name='admin_0_boundary_lines_land', scale='10m',
-                                      facecolor='none', edgecolor='grey', linewidth=1)
-    ax2.add_feature(borders)
-    gl = ax2.gridlines(draw_labels=True)
-    gl.xlabels_top = False
-    gl.ylabels_right = False
-
-    return likl
-
-def plot_likelihood_function(config, likl, plot_true=False,
-                             plot_maxlikl=True, evla=None, evlo=None, evdp=None, evt0=None, 
-                             aspect0=None, aspect1=None, aspect2=None,
-                             cmap='bone_r', scale_bar_length=5, scale_bar_position=(0.85,0.05),
+def plot_likelihood_function(config, likl, plot_true=False, plot_maxlikl=True, evla=None, evlo=None, evdp=None, evt0=None,
+                             aspect0=None, aspect1=None, aspect2=None, cmap='bone_r', scale_bar_length=5, scale_bar_position=(0.85, 0.05),
                              override_extent=None, baz=None, plot_times=False, plot_depth_slices=False):
     '''
-    Plots the 4D likelihood function, maximum likelihood value, and optionally (if plot_true=True)
-    the true or known location
-
-    Note that aspect has to be set manually by trial and error to ensure that the subplots line
-    up correctly
+    Plots slices of the 4D likelihood function through its maximum, and optionally (if plot_true=True) the true or known location
 
     Use override_extent to define a custom lat/lon boundary: override_extent = [lon0,lon1,lat0,lat1]
 
-    If using only backazimuths, set plot_all_subplots = False to just show a map
+    The panels line up by themselves: aspect0, aspect1 and aspect2 are no longer used.
     '''
+    config = load_config(config)
+    lons, lats, z = _axes(config)
+    t0s = _origin_times(config)
+    k, i, j, m = np.unravel_index(likl.argmax(), likl.shape)
+    best = UTCDateTime(num2date(t0s[k]))
+    sections = (likl[k, i, :, :].T, likl[k, :, j, :]) if plot_depth_slices and len(z) > 1 else None
+    time = ((t0s - t0s[k]) * 86400, likl[:, i, j, m]) if plot_times and len(t0s) > 1 else None
+    fig = _plot_marginals(config, likl[k, :, :, m], sections, time, f'origin time (s after {best})', plot_credibility=False, cmap=cmap,
+                          scale_bar_length=scale_bar_length, scale_bar_position=scale_bar_position, override_extent=override_extent,
+                          plot_baz=baz is not None, baz=baz, plot_true=plot_true, evla=evla, evlo=evlo, evdp=evdp, plot_maxlikl=plot_maxlikl)
+    if time is not None and plot_true and evt0 is not None:
+        fig.axes[-1].axvline((evt0 - t0s[k]) * 86400, color='b', ls='--')
 
-    g = Geod(ellps='sphere')
-
-    # Reading data from prediction_file:
-    data = pickle.load(open(config['model_file'], 'rb'))
-    t_p = data[0]; t_s = data[1]; b = data[2]
-
-    # Reading parameters from configuration:
-    bounds = config['grid']['bounds']; N_lon = config['grid']['N_lon']
-    N_lat = config['grid']['N_lat']; N_d = config['grid']['N_d']
-    t_start = date2num(UTCDateTime(config['time-grid']['t_start']).datetime)
-    t_end = date2num(UTCDateTime(config['time-grid']['t_end']).datetime)
-    t0s = np.linspace(t_start,t_end,config['time-grid']['N_t'])
-    stla = config['stations']['stla']
-    stlo = config['stations']['stlo']
-
-    lons = np.linspace(bounds[0], bounds[1], N_lon)
-    lats = np.linspace(bounds[2], bounds[3], N_lat)
-    x, y = np.meshgrid(lons, lats)
-    z = np.linspace(bounds[4], bounds[5], N_d)
-
-    k_, i_, j_, l_ = np.unravel_index(likl.argmax(), likl.shape)
-
-    fig = plt.figure(figsize=(8, 6))
-
-    if plot_times:
-        ax1 = plt.subplot2grid((4, 3), (0, 0), colspan=3)
-        plt.plot_date(t0s, likl[:, i_, j_, l_], 'k-')
-        if aspect0 is not None:
-            ax1.set_aspect(aspect0)
-        y_lims = plt.gca().get_ylim()
-        if plot_true:
-            plt.plot_date([evt0, evt0], [y_lims[0], y_lims[1]], 'b--')
-        if plot_maxlikl:
-            plt.plot_date([t0s[k_], t0s[k_]], [y_lims[0], y_lims[1]], 'r--')
-        plt.ylim(y_lims)
-        plt.gca().xaxis.tick_top()
-        plt.gca().set_yticks([])
-    
-    if plot_times:
-        if plot_depth_slices:
-            ax2 = plt.subplot2grid((4, 3), (1, 0), rowspan=2, colspan=2, projection=ccrs.PlateCarree())
-        else:
-            ax2 = plt.subplot2grid((4, 3), (1, 0), rowspan=3, colspan=3, projection=ccrs.PlateCarree())
-    else:
-        ax2 = plt.axes(projection=ccrs.PlateCarree())
-    
-    for i in range(0, len(stla)):
-        ax2.plot(stlo[i], stla[i], marker='^', color='w', mec='k', mew=1,
-                transform=ccrs.Geodetic())
-        if baz is not None:
-            if baz[i] is not None:
-                lons_along_gcpath = [stlo[i]]
-                lats_along_gcpath = [stla[i]]
-                for j in range(1, 1000):
-                    fwd = g.fwd(stlo[i], stla[i], baz[i], j * 1000)
-                    lons_along_gcpath.append(fwd[0])
-                    lats_along_gcpath.append(fwd[1])
-                ax2.plot(lons_along_gcpath, lats_along_gcpath, linewidth=0.4, color='r', transform=ccrs.Geodetic())
-    ax2.pcolormesh(x-np.diff(lons)[0]/2, y-np.diff(lats)[0]/2, likl[k_,:,:,l_], transform=ccrs.PlateCarree(),
-                cmap=plt.get_cmap(cmap))
-    if plot_true:
-        if override_extent:
-            ax2.plot([override_extent[0], override_extent[1]], [evla, evla], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([evlo, evlo], [override_extent[2], override_extent[3]], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
-        else:
-            ax2.plot([np.min(lons), np.max(lons)], [evla, evla], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([evlo, evlo], [np.min(lats), np.max(lats)], 'b--', lw=1,
-                transform=ccrs.PlateCarree())
-    if plot_maxlikl:
-        if override_extent:
-            ax2.plot([override_extent[0], override_extent[1]], [lats[i_], lats[i_]], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([lons[j_], lons[j_]], [override_extent[2], override_extent[3]], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-        else:
-            ax2.plot([np.min(lons), np.max(lons)], [lats[i_], lats[i_]], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-            ax2.plot([lons[j_], lons[j_]], [np.min(lats), np.max(lats)], 'r--', lw=1,
-                transform=ccrs.PlateCarree())
-    ax2.set_extent([bounds[0], bounds[1], bounds[2], bounds[3]])
-    if override_extent is not None:
-        ax2.set_extent([override_extent[0], override_extent[1], override_extent[2], override_extent[3]])
-    scale_bar(ax2, scale_bar_length, location=scale_bar_position)
-    
-    ax2.coastlines(resolution='10m')
-    borders = cfeature.NaturalEarthFeature(category='cultural', name='admin_0_boundary_lines_land', scale='10m',
-                                      facecolor='none', edgecolor='grey', linewidth=1)
-    ax2.add_feature(borders)
-    gl = ax2.gridlines(draw_labels=True)
-    gl.xlabels_top = False
-    gl.ylabels_right = False
-
-    if plot_depth_slices:
-        ax3 = plt.subplot2grid((4, 3), (1, 2), rowspan=2)
-        plt.pcolormesh(z-np.diff(z)[0]/2, lats-np.diff(lats)[0]/2, likl[k_,:,j_,:], cmap=plt.get_cmap(cmap))
-        if aspect1 is not None:
-            ax3.set_aspect(aspect1)                                # This has to be found manually by trial and error!
-        if plot_true:
-            if override_extent:
-                ax3.plot([np.min(z), np.max(z)], [evla, evla], 'b--', lw=1)
-                ax3.plot([evdp, evdp], [override_extent[2], override_extent[3]], 'b--', lw=1)
-            else:
-                ax3.plot([np.min(z), np.max(z)], [evla, evla], 'b--', lw=1)
-                ax3.plot([evdp, evdp], [np.min(lats), np.max(lats)], 'b--', lw=1)
-        if plot_maxlikl:
-            if override_extent:
-                ax3.plot([np.min(z), np.max(z)], [lats[i_], lats[i_]], 'r--', lw=1)
-                ax3.plot([z[l_], z[l_]], [override_extent[2], override_extent[3]], 'r--', lw=1)
-            else:
-                ax3.plot([np.min(z), np.max(z)], [lats[i_], lats[i_]], 'r--', lw=1)
-                ax3.plot([z[l_], z[l_]], [np.min(lats), np.max(lats)], 'r--', lw=1)
-        plt.xlim([bounds[4], bounds[5]])
-        plt.ylim([bounds[2], bounds[3]])
-        if override_extent is not None:
-            plt.ylim([override_extent[2], override_extent[3]])
-        plt.xlabel('Depth (km)')
-
-    if plot_depth_slices:
-        ax4 = plt.subplot2grid((4, 3), (3, 0), colspan=2)
-        plt.pcolormesh(lons-np.diff(lons)[0]/2, z-np.diff(z)[0]/2, likl[k_,i_,:,:].transpose(), cmap=plt.get_cmap(cmap))
-        plt.gca().xaxis.tick_top()
-        if aspect2 is not None:
-            ax4.set_aspect(aspect2)
-        if plot_true:
-            if override_extent:
-                ax4.plot([evlo, evlo], [np.min(z), np.max(z)], 'b--', lw=1)
-                ax4.plot([override_extent[0], override_extent[1]], [evdp, evdp], 'b--', lw=1)
-            else:
-                ax4.plot([evlo, evlo], [np.min(z), np.max(z)], 'b--', lw=1)
-                ax4.plot([np.min(lons), np.max(lons)], [evdp, evdp], 'b--', lw=1)
-        if plot_maxlikl:
-            if override_extent:
-                ax4.plot([lons[j_], lons[j_]], [np.min(z), np.max(z)], 'r--', lw=1)
-                ax4.plot([override_extent[0], override_extent[1]], [z[l_], z[l_]], 'r--', lw=1)
-            else:
-                ax4.plot([lons[j_], lons[j_]], [np.min(z), np.max(z)], 'r--', lw=1)
-                ax4.plot([np.min(lons), np.max(lons)], [z[l_], z[l_]], 'r--', lw=1)
-        plt.xlim([bounds[0], bounds[1]])
-        if override_extent is not None:
-            plt.xlim([override_extent[0], override_extent[1]])
-        plt.ylim([bounds[4], bounds[5]])
-        plt.ylabel('Depth (km)')
-        plt.gca().invert_yaxis()
-
-        plt.setp(ax3.get_yticklabels(), visible=False)
-        plt.setp(ax4.get_xticklabels(), visible=False)
 
 def scale_bar(ax, length=None, location=(0.5, 0.05), linewidth=3):
     """
