@@ -1,0 +1,27 @@
+# The Antares rocket explosion, 28 October 2014: infrasound arrival times and a backazimuth
+# True source: 37.83 N, 75.49 W, 22:23:03 UTC
+#
+# Three single stations to the north-east give times, and one array, on Bermuda, gives a direction. Neither is enough alone.
+#
+# Arrival times are stratospheric arrivals picked by Vergoz et al. (2018). The celerities, and the correction of the backazimuth
+# for the wind, come from ray tracing through 26 model atmospheres, from the true source.
+
+[grid]
+bounds = [-89.0, -61.0, 29.5, 47.0, 0.0, 0.0]
+N_lon = 561
+N_lat = 351
+N_d = 1                 # at the surface
+
+[stations]
+stnm = ["N63A", "M65A", "I63A", "I51GB"]
+stla = [40.9878, 41.5620, 44.0505, 32.3615]
+stlo = [-72.5206, -70.6466, -70.5809, -64.6987]
+
+[data]
+t_i = ["2014-10-28T22:47:05", "2014-10-28T22:56:01", "2014-10-28T23:09:07", ""]
+celerity = [0.2991, 0.2955, 0.2909, ""]      # km/s
+b = ["", "", "", "304.5"]                   # measured 308.2, minus 3.7 for the wind
+
+[uncertainty]
+i_std = [14, 20, 28, ""]                    # s; 1% of each travel time
+b_std = 2                                   # degrees

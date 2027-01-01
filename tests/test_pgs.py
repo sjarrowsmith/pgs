@@ -148,9 +148,44 @@ def test_configuration_errors_are_explained():
     raises(FileNotFoundError, 'nothing.toml', pgs.locate, 'nothing.toml')
 
 
+def test_infrasound_times():
+    config = copy.deepcopy(CONFIG)
+    del config['earth_model'], config['model_file']                 # not needed
+    config['grid'].update(bounds=[-99., -96., 35., 38., 0., 0.], N_lon=61, N_lat=61, N_d=1)
+    config['stations'] = dict(stla=[39., 35.5, 33.], stlo=[-96., -92., -99.])
+    celerity = [0.30, 0.28, 0.31]
+    d = pgs.GEOD.inv([-97.5] * 3, [36.5] * 3, config['stations']['stlo'], config['stations']['stla'])[2]
+    config['data'] = dict(t_i=[str(T0 + x / 1000 / c) for x, c in zip(d, celerity)], celerity=celerity)
+    event = pgs.locate(config, i_std=10)
+    assert abs(event.latitude - 36.5) < 1e-6 and abs(event.longitude + 97.5) < 1e-6 and abs(event.origin_time - T0) < 0.01
+    assert pgs.locate(config, i_std=20).area() > 2 * event.area()
+    raises(ValueError, 'i_std', pgs.locate, config)
+
+
+def test_examples():
+    for name, true, moves in (('antares', (37.83, -75.49, 0), 10), ('seismic', (36.635, -97.714, 4.), 2), ('seismoacoustic', (40., -110., 0.), 10)):
+        config = pgs.load_config(Path(__file__).resolve().parent.parent / 'examples' / f'{name}.toml')
+        if 'model_file' in config:
+            config['model_file'] = str(FOLDER / config['model_file'])
+        event = pgs.locate(config)
+        assert pgs.GEOD.inv(event.longitude, event.latitude, true[1], true[0])[2] / 1000 < moves
+        for axis, v in zip(('lat', 'lon', 'depth'), true):
+            a, b = event.interval(axis, 0.99)
+            assert a <= v <= b, (name, axis, a, v, b)
+
+
+def test_uncertainty_in_the_configuration():
+    event = {**EVENT, 'uncertainty': dict(t_std=0.1, b_std=[3, 3, 3])}
+    assert np.allclose(pgs.locate(event).pdf, pgs.locate(EVENT, t_std=0.1, b_std=3).pdf)
+    assert np.allclose(pgs.locate(event, t_std=0.3).pdf, pgs.locate(EVENT, t_std=0.3, b_std=3).pdf)
+    raises(ValueError, 'No uncertainty is given for b at station 2', pgs.locate, EVENT, b_std=[5, '', 5])
+    raises(ValueError, 'larger than zero', pgs.locate, EVENT, t_std=0)
+    raises(ValueError, '2 values for 3', pgs.locate, EVENT, t_std=[1, 1])
+
+
 def test_figures():
     event = pgs.locate(EVENT, b_std=13)
-    event.plot(true=(TRUE['evla'], TRUE['evlo'], 2.)).savefig(FOLDER / 'locate.png')
+    event.plot(true=(TRUE['evla'], TRUE['evlo'], 2.), show=False).savefig(FOLDER / 'locate.png')
     likl = pgs.do_location(EVENT, b_std=13, use_b=True)
     pgs.plot_marginal_distributions(EVENT, likl, aspect1=105, aspect2=0.005, plot_maxlikl=True, scale_bar_length=1, cred=0.9,
                                     do_smoothing=True, smoothing_width=0.5)
@@ -163,7 +198,7 @@ def test_figures():
     surface = copy.deepcopy(EVENT)
     surface['model_file'] = str(FOLDER / 'surface.model')
     surface['grid'].update(bounds=[-97.78, -97.57, 36.57, 36.66, 0., 0.], N_d=1)
-    pgs.locate(surface).plot().savefig(FOLDER / 'surface.png')
+    pgs.locate(surface).plot(show=False).savefig(FOLDER / 'surface.png')
     plt.close('all')
 
 

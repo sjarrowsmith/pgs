@@ -1,0 +1,25 @@
+# A small earthquake recorded by three nearby stations: P and S times (synthetic)
+# True source: 36.635 N, 97.714 W, 4 km deep, 2016-01-01 12:00:00
+#
+# Random errors with the standard deviations given in [uncertainty] were added to exact arrival times.
+
+model_file = "seismic.model"                 # predicted travel times are kept here, and made when needed
+earth_model = "ak135"
+
+[grid]
+bounds = [-97.78, -97.62, 36.56, 36.69, 0.0, 10.0]
+N_lon = 65
+N_lat = 65
+N_d = 41
+
+[stations]
+stnm = ["STN1", "STN2", "STN3"]
+stla = [36.6153, 36.617, 36.581]
+stlo = [-97.733, -97.601, -97.662]
+
+[data]
+t_p = ["2016-01-01T12:00:00.85", "2016-01-01T12:00:01.83", "2016-01-01T12:00:01.45"]
+t_s = ["2016-01-01T12:00:01.44", "2016-01-01T12:00:03.23", "2016-01-01T12:00:02.50"]
+
+[uncertainty]
+t_std = 0.05                                # s

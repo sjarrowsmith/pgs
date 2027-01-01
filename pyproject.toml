@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pgs"
+description = "Probabilistic Global Search for seismic or acoustic location"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [{ name = "Stephen Arrowsmith" }]
+dependencies = ["cartopy", "matplotlib", "numpy", "obspy", "pyproj", "scipy", "toml"]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/sjarrowsmith/pgs"
+Paper = "https://doi.org/10.1785/0220200292"
+
+[tool.setuptools]
+py-modules = ["pgs"]
+
+[tool.setuptools.dynamic]
+version = { attr = "pgs.__version__" }

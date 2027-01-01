@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: If you use pgs, please cite the paper that describes it.
+title: pgs
+type: software
+license: MIT
+authors:
+  - {family-names: Arrowsmith, given-names: Stephen}
+repository-code: https://github.com/sjarrowsmith/pgs
+preferred-citation:
+  type: article
+  title: "Event location with sparse data: When probabilistic global search is important"
+  authors:
+    - {family-names: Arrowsmith, given-names: Stephen}
+    - {family-names: Park, given-names: Junghyun}
+    - {family-names: Che, given-names: Il-Young}
+    - {family-names: Stump, given-names: Brian}
+    - {family-names: Averbuch, given-names: Gil}
+  journal: Seismological Research Letters
+  volume: 92
+  issue: 2A
+  start: 976
+  end: 985
+  year: 2021
+  doi: 10.1785/0220200292

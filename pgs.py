@@ -4,12 +4,12 @@ PGS: Probabilistic Global Search for seismic and acoustic event location
 Quick start (see README.md and tutorial.ipynb):
 
     import pgs
-    event = pgs.locate('event.toml', t_std=0.2, b_std=5)
+    event = pgs.locate('examples/antares.toml')
     print(event)
     event.plot()
 
 Method: every point of a latitude, longitude and depth grid is scored with the product of a Gaussian for each P and S
-arrival time and each backazimuth (Arrowsmith et al., 2021, doi 10.1785/0220200292).
+arrival time, infrasound arrival time and backazimuth (Arrowsmith et al., 2021, doi 10.1785/0220200292).
 '''
 import concurrent.futures
 import contextlib
@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import sys
+import tomllib
 import warnings
 from pathlib import Path
 
@@ -27,11 +28,14 @@ import numpy as np
 import toml
 from cartopy.io import shapereader
 from matplotlib.dates import date2num, num2date
+from matplotlib.ticker import MaxNLocator
 from obspy import UTCDateTime
 from obspy.taup import TauPyModel
 from obspy.taup.taup_create import build_taup_model
 from pyproj import Geod
 from scipy.ndimage import gaussian_filter
+
+__version__ = '2.0.0'
 
 GEOD = Geod(ellps='sphere')
 KM_PER_DEG = 111.1
@@ -50,10 +54,14 @@ def load_config(config):
     if not isinstance(config, dict):
         if not Path(config).exists():
             raise FileNotFoundError(f'No configuration file called {config}')
-        config = toml.load(config)
+        with open(config, 'rb') as f:
+            try:
+                config = tomllib.load(f)
+            except tomllib.TOMLDecodeError as e:
+                raise ValueError(f'{config} is not a valid TOML file: {e}') from None
 
     problems = []
-    for name in ('model_file', 'earth_model', 'grid', 'stations'):
+    for name in ('grid', 'stations'):
         if name not in config:
             problems.append(f'"{name}" is missing')
     grid, stations = config.get('grid', {}), config.get('stations', {})
@@ -79,10 +87,11 @@ def load_config(config):
     n = len(stations.get('stla', []))
     if len(stations.get('stlo', [])) != n:
         problems.append('"stla" and "stlo" have different lengths')
-    for name in ('t_p', 't_s', 'b', 't_i'):
-        values = config.get('data', {}).get(name)
-        if values is not None and len(values) != n:
-            problems.append(f'"{name}" in [data] has {len(values)} values for {n} stations (use "" where there is none)')
+    for section, names in (('data', ('t_p', 't_s', 'b', 't_i', 'celerity')), ('uncertainty', ('t_std', 'b_std', 'i_std'))):
+        for name in names:
+            values = config.get(section, {}).get(name)
+            if values is not None and not isinstance(values, (int, float)) and len(values) != n:
+                problems.append(f'"{name}" in [{section}] has {len(values)} values for {n} stations (use "" where there is none)')
     if problems:
         raise ValueError('Problems in the configuration:\n  - ' + '\n  - '.join(problems))
     return config
@@ -242,6 +251,28 @@ def interpolate_times(dist, grid_dists, grid_times):
     return out
 
 
+def _per_station(config, section, name, value, default):
+    '''
+    One number for each station, from value if given, or else from the configuration, or else default. nan where it is "".
+    '''
+    value = config.get(section, {}).get(name, default) if value is None else value
+    if not np.ndim(value):
+        value = [value]
+    n = len(config['stations']['stla'])
+    if len(value) not in (1, n):
+        raise ValueError(f'{name} has {len(value)} values for {n} stations')
+    value = np.array([np.nan if v is None or v == '' else float(v) for v in value])
+    if (value <= 0).any():
+        raise ValueError(f'{name} must be larger than zero')
+    return np.broadcast_to(value, n)
+
+
+def _need_earth_model(config):
+    missing = [k for k in ('model_file', 'earth_model') if k not in config]
+    if missing:
+        raise ValueError(f'P and S times need "{missing[0]}" in the configuration')
+
+
 def _model_key(config):
     '''Identifies what the predictions depend on, so that a file made for another grid is not used by mistake'''
     source = config['earth_model']
@@ -260,6 +291,7 @@ def make_model_file(config, del_dist=1, p_phase=('P', 'p'), s_phase=('S', 's'), 
     n_workers is the number of processes, chosen automatically by default (threads_per_worker is no longer used)
     '''
     config = load_config(config)
+    _need_earth_model(config)
     if del_dist <= 0:
         raise ValueError('del_dist must be larger than zero')
     lons, lats, z = _axes(config)
@@ -282,6 +314,7 @@ def load_model_file(config):
     first if it does not exist, was made for other stations or another grid, or comes from an older version of pgs.
     '''
     config = load_config(config)
+    _need_earth_model(config)
     path, reason = Path(config['model_file']), None
     if not path.exists():
         reason = 'does not exist yet'
@@ -308,7 +341,8 @@ def compute_predictions(config, evla, evlo, evdp, evt0, std_p=0, std_s=0, std_b=
     - std_p, std_s and std_b are the standard deviations of Gaussian errors to add to P times, S times and backazimuths
     - seed makes the errors repeatable
     '''
-    config = load_config(config)
+    config = load_config({k: v for k, v in config.items() if k != 'data'} if isinstance(config, dict) else config)
+    _need_earth_model(config)
     model, rng = _load_earth_model(config['earth_model']), np.random.default_rng(seed)
     t0 = UTCDateTime(num2date(evt0)) if isinstance(evt0, (int, float, np.number)) else UTCDateTime(evt0)
     dist, baz = _distances_backazimuths(np.array([[evlo]], float), np.array([[evla]], float), config['stations']['stlo'], config['stations']['stla'])
@@ -330,7 +364,7 @@ def compute_predictions(config, evla, evlo, evdp, evt0, std_p=0, std_s=0, std_b=
 # Location
 # ---------------------------------------------------------------------------------------------------------------------
 
-def _misfit(config, t_std, b_std, use_p, use_s, use_b):
+def _misfit(config, t_std, b_std, use_p, use_s, use_b, i_std=None, celerity=None):
     '''
     Everything needed to score the grid. With Gaussian errors, the misfit at origin time t0 is
         misfit + weight * (t0 - best_t0)**2
@@ -338,19 +372,30 @@ def _misfit(config, t_std, b_std, use_p, use_s, use_b):
 
     Returns misfit and best_t0 (s after t_ref), each [N_lat, N_lon, N_d], weight (1/s^2, zero if no times are used), t_ref
     '''
-    t_p, t_s, baz = load_model_file(config)
+    lons, lats, z = _axes(config)
     n = len(config['stations']['stla'])
-    t_std, b_std = (np.broadcast_to(np.asarray(v, float), n) for v in (t_std, b_std))
-    if (t_std <= 0).any() or (b_std <= 0).any():
-        raise ValueError('t_std and b_std must be larger than zero')
+    dist, baz = _distances_backazimuths(*np.meshgrid(lons, lats), config['stations']['stlo'], config['stations']['stla'])
+    t_std, b_std = _per_station(config, 'uncertainty', 't_std', t_std, 0.2), _per_station(config, 'uncertainty', 'b_std', b_std, 5)
+    i_std, celerity = _per_station(config, 'uncertainty', 'i_std', i_std, None), _per_station(config, 'data', 'celerity', celerity, 0.3)
 
-    times = [(t, pred[i], t_std[i], f'{name} at station {i + 1}') for name, use, pred in (('t_p', use_p, t_p), ('t_s', use_s, t_s)) if use
-             for i, t in enumerate(_measured(config, name)) if t is not None]
-    bazs = [(b, baz[i], b_std[i]) for i, b in enumerate(_measured(config, 'b')) if use_b and b is not None]
+    used = [(name, _measured(config, name)) for name, use in (('t_p', use_p), ('t_s', use_s)) if use]
+    used = [(name, values) for name, values in used if any(v is not None for v in values)]
+    pred = dict(zip(('t_p', 't_s'), load_model_file(config))) if used else {}
+    times = [(t, pred[name][i], t_std[i], f'{name} at station {i + 1}') for name, values in used for i, t in enumerate(values) if t is not None]
+    if np.isfinite(i_std).any():
+        times += [(t, np.repeat((dist[i] / celerity[i])[:, :, None], len(z), axis=2), i_std[i], f't_i at station {i + 1}')
+                  for i, t in enumerate(_measured(config, 't_i')) if t is not None]
+    bazs = [(b, baz[i], b_std[i], f'b at station {i + 1}') for i, b in enumerate(_measured(config, 'b')) if use_b and b is not None]
     if not times and not bazs:
-        raise ValueError('No measurements to use: check [data] in the configuration, and use_p, use_s and use_b')
+        raise ValueError('No measurements to use: check [data] in the configuration, and use_p, use_s and use_b '
+                         '(infrasound times also need i_std)')
 
-    shape = t_p.shape[1:]
+    for _, pred_i, std, name in times + bazs:
+        if np.isnan(std):
+            raise ValueError(f'No uncertainty is given for {name}')
+        if name.startswith('t_i') and np.isnan(pred_i).all():
+            raise ValueError(f'No celerity is given for {name}')
+    shape = (len(lats), len(lons), len(z))
     misfit, best_t0, weight, t_ref = np.zeros(shape), np.zeros(shape), 0.0, None
     if times:
         t_ref = times[0][0]
@@ -363,7 +408,7 @@ def _misfit(config, t_std, b_std, use_p, use_s, use_b):
         best_t0 /= weight
         for t, pred, std, _ in times:
             misfit += ((t - t_ref - pred - best_t0) / std) ** 2
-    for b, pred, std in bazs:
+    for b, pred, std, _ in bazs:
         misfit += (((b - pred + 180) % 360 - 180)[:, :, None] / std) ** 2
     return misfit, best_t0, weight, t_ref
 
@@ -380,6 +425,11 @@ def _credibility(density, weight):
     out = np.empty(density.size)
     out[order] = np.cumsum(mass) / mass.sum()
     return out.reshape(density.shape)
+
+
+def _time_text(t, places):
+    t = UTCDateTime(round(t.timestamp, places))
+    return t.strftime('%Y-%m-%d %H:%M:%S') + (f'.{t.microsecond:06d}'[:places + 1] if places else '')
 
 
 class Location:
@@ -456,22 +506,30 @@ class Location:
             lines.append('  origin time  not resolved (no arrival times used)')
         else:
             t, p = self.origin_time_pdf()
-            lines.append('  origin time  %s   (%+.2f to %+.2f s)' % (self.origin_time, *_interval(t, p, cred)))
-        return '\n'.join(lines + [f'  {pc} region   {self.area(cred):.4g} km2'])
+            a, b = _interval(t, p, cred)
+            places = max(0, min(3, int(np.ceil(1 - np.log10(b - a)))))
+            lines.append(f'  origin time  {_time_text(self.origin_time, places)}   ({a:+.{places}f} to {b:+.{places}f} s)')
+        area = self.area(cred)
+        area = round(area, 2 - int(np.floor(np.log10(area))))       # three figures
+        return '\n'.join(lines + [f'  {pc} region   {area:,.{0 if area >= 100 else 1 if area >= 10 else 2}f} km2'])
 
     __str__ = __repr__ = summary
 
-    def plot(self, cred=0.9, true=None, **options):
+    def plot(self, cred=0.9, true=None, show=True, **options):
         '''
         Draws the epicentre, depth sections if there is more than one depth, and the origin time. true is an optional
-        (latitude, longitude, depth) to mark. Other options are those of plot_marginal_distributions. Returns the figure.
+        (latitude, longitude, depth) to mark. Other options are those of plot_marginal_distributions.
+        With show=False, returns the figure instead of showing it, for example to save it.
         '''
         if true is not None:
             options.update(plot_true=True, evla=true[0], evlo=true[1], evdp=true[2] if len(true) > 2 else None)
         sections = None if len(self.depths) == 1 else (self.marginal('depth', 'lon'), self.marginal('lat', 'depth'))
         time = self.origin_time_pdf() if self._weight else None
-        label = f'origin time (s after {self.origin_time.strftime("%Y-%m-%d %H:%M:%S.%f")[:-4]})' if self._weight else ''
-        return _plot_marginals(self.config, self.marginal('lat', 'lon'), sections, time, label, cred=cred, **options)
+        label = f'origin time (s after {_time_text(self.origin_time, 2)})' if self._weight else ''
+        fig = _plot_marginals(self.config, self.marginal('lat', 'lon'), sections, time, label, cred=cred, **options)
+        if not show:
+            return fig
+        plt.show()
 
 
 def _interval(x, pdf, cred):
@@ -481,24 +539,27 @@ def _interval(x, pdf, cred):
     return tuple(float(v) for v in np.interp([0.5 - cred / 2, 0.5 + cred / 2], c / c[-1], x))
 
 
-def locate(config, t_std=0.2, b_std=5, use_p=True, use_s=True, use_b=True):
+def locate(config, t_std=None, b_std=None, use_p=True, use_s=True, use_b=True, i_std=None, celerity=None):
     '''
     Locates an event and returns a Location, which can be printed and plotted
 
     config is a TOML file name or a dictionary. A [time-grid] is not needed and is ignored: the origin time is
     integrated exactly, with no limits on it.
-    t_std and b_std are the standard deviations of arrival times (s) and backazimuths (degrees): one number, or a list with
-    one for each station
+    t_std, b_std and i_std are the standard deviations of P and S times (s), backazimuths (degrees) and infrasound times (s): one
+    number, or a list with one for each station. If not given here, they are read from [uncertainty] in the configuration, and
+    otherwise t_std is 0.2 and b_std is 5. Infrasound times (t_i) are only used if i_std is given in one place or the other.
+    celerity is the infrasound celerity (km/s), one number or a list. If not given here, it is read from [data], and otherwise is 0.3
     use_p, use_s and use_b say which measurements to use, where there are any
     '''
     config = load_config(config)
-    return Location(config, *_misfit(config, t_std, b_std, use_p, use_s, use_b))
+    return Location(config, *_misfit(config, t_std, b_std, use_p, use_s, use_b, i_std, celerity))
 
 
-def do_location(config, t_std=0.2, b_std=5, use_p=True, use_s=True, use_b=False, threads_per_worker=None, n_workers=None):
+def do_location(config, t_std=None, b_std=None, use_p=True, use_s=True, use_b=False, threads_per_worker=None, n_workers=None,
+                i_std=None, celerity=None):
     '''
     Computes the likelihood at every origin time of the [time-grid] and every grid node. locate is faster and simpler
-    unless this array is needed.
+    unless this array is needed. The parameters are those of locate.
 
     Output:
     likl is a 4D matrix with dimensions [N_origin times, N_lat, N_lon, N_d], scaled so that its largest value is 1
@@ -506,7 +567,7 @@ def do_location(config, t_std=0.2, b_std=5, use_p=True, use_s=True, use_b=False,
     (threads_per_worker and n_workers are no longer used)
     '''
     config = load_config(config)
-    misfit, best_t0, weight, t_ref = _misfit(config, t_std, b_std, use_p, use_s, use_b)
+    misfit, best_t0, weight, t_ref = _misfit(config, t_std, b_std, use_p, use_s, use_b, i_std, celerity)
     t0s = _origin_times(config)
     t0 = np.zeros(len(t0s)) if t_ref is None else (t0s - date2num(t_ref.datetime)) * 86400
     likl = misfit + weight * (t0[:, None, None, None] - best_t0) ** 2
@@ -597,7 +658,8 @@ def _map(ax, config, p, cmap='hot_r', scale_bar_length=5, scale_bar_position=(0.
     if shp_file is not None:
         ax.add_geometries(shapereader.Reader(shp_file).geometries(), pc, facecolor='lightgray', alpha=0.3, edgecolor='black')
     else:
-        ax.coastlines(resolution='10m')
+        wide = np.ptp((override_extent or config['grid']['bounds'])[:2]) > 5
+        ax.coastlines(resolution='50m' if wide else '10m', linewidth=0.7 if wide else 1)
     ax.add_feature(cfeature.NaturalEarthFeature(category='cultural', name='admin_0_boundary_lines_land', scale='10m',
                                                 facecolor='none', edgecolor='grey', linewidth=1))
     p = _shade(ax, lons, lats, p, cmap, cred, plot_credibility, smoothing, transform=pc)
@@ -605,8 +667,9 @@ def _map(ax, config, p, cmap='hot_r', scale_bar_length=5, scale_bar_position=(0.
         if plot_is_stations if b is not None else plot_s_stations:
             ax.plot(lo, la, marker='^', color='k' if b is None else 'w', mec='k', mew=1, transform=pc, zorder=5)
         if plot_baz and b is not None:
-            n = 1000
-            x, y, _ = GEOD.fwd(np.full(n, lo), np.full(n, la), np.full(n, b), np.arange(n) * 1000.)
+            far = _distances_backazimuths(*np.meshgrid(lons[[0, -1]], lats[[0, -1]]), [lo], [la])[0].max()       # to cross the grid
+            n = 500
+            x, y, _ = GEOD.fwd(np.full(n, lo), np.full(n, la), np.full(n, b), np.linspace(0, far * 1000, n))
             ax.plot(x, y, linewidth=0.4, color='r', transform=pc)
     if plot_true:
         _cross(ax, evlo, evla, 'b')
@@ -617,6 +680,7 @@ def _map(ax, config, p, cmap='hot_r', scale_bar_length=5, scale_bar_position=(0.
     scale_bar(ax, scale_bar_length, location=scale_bar_position)
     gl = ax.gridlines(draw_labels=True, linewidth=0.5, alpha=0.5)
     gl.right_labels = gl.bottom_labels = False
+    gl.xlocator = MaxNLocator(5, steps=[1, 2, 5, 10])
     return p
 
 
@@ -730,16 +794,14 @@ def scale_bar(ax, length=None, location=(0.5, 0.05), linewidth=3):
     """
     #Get the limits of the axis in lat long
     llx0, llx1, lly0, lly1 = ax.get_extent(ccrs.PlateCarree())
-    #Make tmc horizontally centred on the middle of the map,
-    #vertically at scale bar location
-    sbllx = (llx1 + llx0) / 2
+    #Make tmc centred on the scale bar, so that the bar is level
+    sbllx = llx0 + (llx1 - llx0) * location[0]
     sblly = lly0 + (lly1 - lly0) * location[1]
     tmc = ccrs.TransverseMercator(sbllx, sblly)
     #Get the extent of the plotted area in coordinates in metres
     x0, x1, y0, y1 = ax.get_extent(tmc)
     #Turn the specified scalebar location into coordinates in metres
-    sbx = x0 + (x1 - x0) * location[0]
-    sby = y0 + (y1 - y0) * location[1]
+    sbx, sby = 0, 0
 
     #Calculate a scale bar length if none has been given
     #(Theres probably a more pythonic way of rounding the number but this works)
